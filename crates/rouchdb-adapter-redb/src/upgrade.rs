@@ -664,11 +664,10 @@ fn create_current_tables(txn: &WriteTransaction) -> Result<()> {
 /// Open a database for the upgrade (or the backup) with a small cache: see
 /// [`UPGRADE_CACHE_BYTES`].
 fn open_for_upgrade(path: &Path) -> Result<Database> {
-    db_err!(
-        redb::Builder::new()
-            .set_cache_size(UPGRADE_CACHE_BYTES)
-            .open(path)
-    )
+    db_err!(durable_growth::open(
+        redb::Builder::new().set_cache_size(UPGRADE_CACHE_BYTES),
+        path
+    ))
 }
 
 /// Open (or create) the file at `path` as `open_with` does.
@@ -676,7 +675,7 @@ pub(crate) fn open_database(
     path: &Path,
     options: &OpenOptions,
 ) -> Result<(Database, Option<UpgradeReport>)> {
-    let db = db_err!(Database::create(path))?;
+    let db = db_err!(durable_growth::create(&redb::Builder::new(), path))?;
     match detect(&db, path)? {
         Detected::Empty => {
             // The tables, the metadata and the guard are created together:
