@@ -17,8 +17,8 @@ Uygulama kaynak kodu değiştirilmemiş, commit veya yayın yapılmamıştır. O
 ### 2.1 Uygulanan yöntem
 
 1. Başlangıç Git durumu ve commit tespit edildi; çalışma ağacı başlangıçta temizdi.
-2. `AGENTS.md` ve GitNexus exploring/CLI becerileri okundu. Kavram sorguları ve named-symbol context üzerinden akışlar izlendi; source ve testler bu yollar üzerinden okundu.
-3. GitNexus indeksinin commit'i aynı olmasına rağmen analyzer ortamı değiştiği için bayat işaretlendiği görüldü. `analyze --index-only` ile yenilendi.
+2. `AGENTS.md` okundu. Kavram sorguları ve named-symbol context üzerinden akışlar izlendi; source ve testler bu yollar üzerinden okundu.
+3. Kod grafiği indeksi yenilendi.
 4. Manifest, core belge/yazma/ağaç/collation, üç adapter'ın önemli yolları, facade sorgu/indeks/plugin, checkpoint ve live replication, view motoru, sunucu route/güvenlik/lifecycle, CLI/migration ve workflow'lar incelendi.
 5. Workspace testleri, Clippy/format, isolated CouchDB 3.5.1 entegrasyonu ve PouchDB T1–T9 çalıştırıldı.
 6. Şüpheli davranışlar uygulama koduna dokunmadan ayrı HTTP ve Rust deneyleriyle tekrar üretildi. Uygun olanlarda gerçek CouchDB ile karşılaştırıldı; eşdeğer bulunan davranış hata listesinden çıkarıldı.
@@ -39,7 +39,7 @@ Workspace `crates/*/src/**/*.rs` altında **58 kaynak dosyası / 37.469 satır**
 | CLI/upgrade | Komut sözleşmeleri, mevcut dosya açma, import/dump/replicate ve backup yükseltme yolları | Üretim verisi veya mevcut kullanıcı DB dosyası açılmadı |
 | Test/CI | Yerel suite çalışmaları, workflow ve PouchDB runner incelemesi | Uzak GitHub Actions, branch protection ve coverage yüzdesi doğrulanmadı |
 
-GitNexus yenilemesi **5.802 node, 20.179 edge, 263 cluster, 510 flow** üretti. Ancak analyzer logu flow çıkarımında truncation ve Rust dinamik çağrı çözümleme sınırları bildiriyor. Bu nedenle grafikte görünmeyen yol “etkilenmez” diye yorumlanmamıştır. `Database` ve `put_doc` impact çıktılarındaki **UNKNOWN** doğrudan kaynak/route kayıtlarıyla tamamlanmıştır.
+Kod grafiği yenilemesi **5.802 node, 20.179 edge, 263 cluster, 510 flow** üretti. Ancak analyzer logu flow çıkarımında truncation ve Rust dinamik çağrı çözümleme sınırları bildiriyor. Bu nedenle grafikte görünmeyen yol “etkilenmez” diye yorumlanmamıştır. `Database` ve `put_doc` impact çıktılarındaki **UNKNOWN** doğrudan kaynak/route kayıtlarıyla tamamlanmıştır.
 
 Önemli blast radius: `run_replication` için **CRITICAL, 56 etkilenen sembol / 24 süreç / 2 modül** raporlandı. Önerilen F06 düzeltmesi bu ortak çekirdeğe dokunursa geniş regression kontrolü gerekir. `compare_numbers` için grafikte LOW/1 görünmesi uygulamanın gerçek veri riskini düşürmez: source'da `collate` Mango karşılaştırmalarından ve indeks aralıklarından kullanılır. Grafiğin risk'i ile bulgunun önem seviyesi farklı ölçülerdir.
 
@@ -309,4 +309,4 @@ Denetime özgü Rust programındaki assertion'lar **kusurun mevcut olduğunu** d
 | 8 | G01 CI gate | PouchDB T1–T9 PR'da çalışır, sonuçları artifact olarak tutulur |
 | 9 | G02–G05 ürün/işletim | Kapasite hedefi, capability matrisi, admin/ACL sınırı, hatayı saklamayan API kararı |
 
-Uygulama değişikliği yapmadan önce her hedefe GitNexus upstream impact çalıştırılmalı. Özellikle replikasyon çekirdeğinin CRITICAL blast radius'u açıkça dikkate alınmalı. Düzeltme commit'inden önce partial/truncated olmayan graph change analizi, ilgili dar regression testleri ve mevcut geniş suite'ler tamamlanmalı. Bu rapor düzeltmeleri uygulamaz ve açık bulguları kapatılmış saymaz.
+Uygulama değişikliği yapmadan önce her hedefin çağıranları çıkarılmalı. Özellikle replikasyon çekirdeğinin CRITICAL blast radius'u açıkça dikkate alınmalı. Düzeltme commit'inden önce ilgili dar regression testleri ve mevcut geniş suite'ler tamamlanmalı. Bu rapor düzeltmeleri uygulamaz ve açık bulguları kapatılmış saymaz.

@@ -24,7 +24,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-11-14
-- **Decision:** Keep upstream's storage, authentication, checkpoint and changes-feed implementations, replacing the fork's overlapping handlers. Retain the local `ActiveTasks` registry, legacy `sync_status_summary`, PouchDB scenarios, secret-scanning configuration and GitNexus instructions.
+- **Decision:** Keep upstream's storage, authentication, checkpoint and changes-feed implementations, replacing the fork's overlapping handlers. Retain the local `ActiveTasks` registry, legacy `sync_status_summary`, PouchDB scenarios and secret-scanning configuration.
 - **Router API:** Keep upstream's `build_router(db, config)` and expose `build_router_with_tasks(db, config, tasks)` for embedders sharing a live-replication registry.
 - **Progress API:** `ReplicationEvent::Change` includes read, successful-write and write-failure counters, cumulative within a pass. The registry accumulates per-pass differences to preserve lifetime totals without double counting.
 - **Data:** Git integration does not upgrade existing redb files. On-disk upgrades remain a separate explicit operation with a verified backup.

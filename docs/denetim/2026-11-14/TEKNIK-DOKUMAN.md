@@ -8,7 +8,7 @@ Proje, Rust uygulamalarının çevrimdışı JSON belge saklamasını ve CouchDB
 
 Bu çalışma manifestleri, temel veri yapılarını, yazma planlayıcısını, üç adapter'ın önemli okuma/yazma yollarını, facade API'sini, sorgu ve view motorlarını, checkpoint/replikasyon döngülerini, sunucu route ve güvenlik katmanlarını, CLI ve migration yollarını ve CI/test altyapısını inceler. Her satırın eksiksiz biçimde doğrulandığı, tüm yarış durumlarının elendiği veya üretim kapasitesinin ölçüldüğü iddia edilmez. Okunan alanların ve testlerin ayrıntıları [rapordadır](DENETIM-RAPORU.md).
 
-Kanıtlar `dosya:satır` biçiminde commit'e göre verilir. Satır sayıları sonraki değişikliklerde kayabilir. [Kanıt klasörü](https://github.com/quickly-ltd/rouchdb/tree/68c5e5ea0c1f49d7b3e5557e518ff41d195c5056/docs/denetim/2026-11-14/kanitlar) test günlüklerini, GitNexus çıktısını, tekrar çalıştırılabilir deneyleri ve kaynak manifestini içerir. İnceleme sırasında uygulama kaynak kodu değiştirilmemiştir.
+Kanıtlar `dosya:satır` biçiminde commit'e göre verilir. Satır sayıları sonraki değişikliklerde kayabilir. [Kanıt klasörü](https://github.com/quickly-ltd/rouchdb/tree/68c5e5ea0c1f49d7b3e5557e518ff41d195c5056/docs/denetim/2026-11-14/kanitlar) test günlüklerini, tekrar çalıştırılabilir deneyleri ve kaynak manifestini içerir. İnceleme sırasında uygulama kaynak kodu değiştirilmemiştir.
 
 Önerilen okuma sırası: bu dokümanın mimari ve veri modeli bölümleri → replikasyon ve sunucu sözleşmeleri → [öncelikli bulgular](DENETIM-RAPORU.md#3-bulgu-özeti) → yeniden üretim kanıtları.
 
