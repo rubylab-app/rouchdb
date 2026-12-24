@@ -664,10 +664,9 @@ fn create_current_tables(txn: &WriteTransaction) -> Result<()> {
 /// Open a database for the upgrade (or the backup) with a small cache: see
 /// [`UPGRADE_CACHE_BYTES`].
 fn open_for_upgrade(path: &Path) -> Result<Database> {
-    db_err!(
-        redb::Builder::new()
-            .set_cache_size(UPGRADE_CACHE_BYTES)
-            .open(path)
+    durable_file::open(
+        redb::Builder::new().set_cache_size(UPGRADE_CACHE_BYTES),
+        path,
     )
 }
 
@@ -676,7 +675,7 @@ pub(crate) fn open_database(
     path: &Path,
     options: &OpenOptions,
 ) -> Result<(Database, Option<UpgradeReport>)> {
-    let db = db_err!(Database::create(path))?;
+    let db = durable_file::create(&redb::Builder::new(), path)?;
     match detect(&db, path)? {
         Detected::Empty => {
             // The tables, the metadata and the guard are created together:
@@ -688,6 +687,11 @@ pub(crate) fn open_database(
                 &MetaRecord::new(),
             )?;
             db_err!(txn.commit())?;
+            // Make the name of the new file durable too. As in SQLite, not
+            // an error: some file systems cannot sync a directory.
+            let _ = fault::hit("create:sync_dir")
+                .map_err(|e| std::io::Error::other(e.to_string()))
+                .and_then(|()| sync_parent_dir(path));
             Ok((db, None))
         }
         Detected::Current { missing_tables, .. } => {
@@ -1665,10 +1669,9 @@ fn copy_and_verify(db: &Database, partial: &Path) -> Result<()> {
     }
 
     {
-        let backup = db_err!(
-            redb::Builder::new()
-                .set_cache_size(UPGRADE_CACHE_BYTES)
-                .create(partial)
+        let backup = durable_file::create(
+            redb::Builder::new().set_cache_size(UPGRADE_CACHE_BYTES),
+            partial,
         )?;
         let mut txn = db_err!(backup.begin_write())?;
         txn.set_two_phase_commit(true);
@@ -1758,7 +1761,7 @@ fn verify_table<K: redb::Key + 'static>(
     }
 }
 
-/// Make a rename durable (a no-op where directories cannot be opened).
+/// Make the creation or rename of `path` durable (a no-op where directories cannot be opened).
 fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
@@ -2298,6 +2301,70 @@ mod tests {
         assert!(text.contains("warning: the backup"), "{text}");
         assert!(text.contains("injected failure"), "{text}");
         assert_guarded(&path);
+    }
+
+    #[tokio::test]
+    async fn a_failed_directory_sync_does_not_fail_the_creation() {
+        let dir = tempfile::tempdir().unwrap();
+        fault::set(Some("create:sync_dir"));
+        let result = RedbAdapter::open(dir.path().join("new.redb"), "new");
+        fault::set(None);
+        result.unwrap();
+    }
+
+    /// Issue 39: a power cut at any point of an upgrade that grows the file
+    /// leaves the old file or the upgraded one.
+    #[tokio::test]
+    async fn a_power_cut_during_the_upgrade_never_strands_the_file() {
+        use crate::durable_file::recorder::{Event, for_each_image, record_next};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.redb");
+        sample_legacy(&path);
+        {
+            // The upgrade rewrites this attachment, for which the file has
+            // to grow.
+            let db = Database::open(&path).unwrap();
+            let txn = db.begin_write().unwrap();
+            let bytes = vec![b'x'; 1_100_000];
+            let doc = legacy_record(&one_rev_tree(), 1_000);
+            put(&txn, DOC_TABLE, "big", &doc);
+            put(
+                &txn,
+                REV_DATA_TABLE,
+                &rev_data_key("big", &format!("1-{}", hex(1))),
+                &body(serde_json::json!({}), serde_json::json!({"a": att(&bytes)})),
+            );
+            put(&txn, ATTACHMENT_TABLE, "big\0a", &bytes);
+            change(&txn, 1_000, "big");
+            txn.commit().unwrap();
+        }
+        let old = snapshot(&path);
+        let log = record_next();
+        RedbAdapter::upgrade(&path, UpgradePolicy::InPlaceNoBackup).unwrap();
+        assert!(
+            log.lock()
+                .unwrap()
+                .iter()
+                .any(|event| matches!(event, Event::SetLen(_))),
+            "the file has to grow"
+        );
+
+        let copy = dir.path().join("image.redb");
+        let mut upgraded = 0;
+        let images = for_each_image(&log, |image| {
+            fs::write(&copy, &image.contents).unwrap();
+            let what = image.description;
+            let report =
+                RedbAdapter::inspect_upgrade(&copy).unwrap_or_else(|e| panic!("{what}: {e}"));
+            if report.from == StoredFormat::Current {
+                upgraded += 1;
+                assert_guarded(&copy);
+                assert_eq!(report.doc_count, 4, "{what}");
+            } else {
+                assert!(snapshot(&copy) == old, "{what}");
+            }
+        });
+        assert!((1..images).contains(&upgraded), "{upgraded} of {images}");
     }
 
     /// Without a backup, the advice does not mention one.
