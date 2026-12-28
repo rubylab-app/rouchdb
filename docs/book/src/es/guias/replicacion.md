@@ -71,7 +71,7 @@ let result = local.replicate_to_with_opts(&remote, ReplicationOptions {
 | `checkpoint` | `bool` | `true` | Deshabilitar con `false` para no guardar/leer checkpoints |
 | `live` | `bool` | `false` | Habilitar replicacion continua |
 | `retry` | `bool` | `false` | Reintentar automaticamente en caso de error |
-| `poll_interval` | `Duration` | `500ms` | Intervalo de sondeo en modo continuo. `Duration::ZERO` significa el valor por defecto; `Duration::MAX` nunca sondea |
+| `poll_interval` | `Duration` | `500ms` | Intervalo de sondeo en modo continuo, para un origen que no puede avisar de sus cambios ni esperar a que los haya. `Duration::ZERO` significa el valor por defecto; `Duration::MAX` nunca sondea |
 | `back_off_function` | `Option<Box<dyn Fn(u32) -> Duration + Send + Sync>>` | `None` | Funcion de backoff para reintentos |
 
 ## Replicacion filtrada
@@ -215,7 +215,7 @@ while let Ok(event) = rx.try_recv() {
 
 ## Replicacion continua (live)
 
-La replicacion continua se ejecuta en segundo plano, sondeando periodicamente por nuevos cambios. Equivalente a `{ live: true }` en PouchDB.
+La replicacion continua se ejecuta en segundo plano y copia los cambios segun ocurren. Un origen local (memoria, redb) avisa de cada cambio; con un CouchDB remoto se mantiene abierta una peticion `_changes?feed=longpoll`, que CouchDB contesta en cuanto hay un cambio. Si esas peticiones fallan, por ejemplo por un proxy, se consultan los cambios cada `poll_interval`; `HttpAdapterOptions { longpoll: false, .. }` hace siempre esto ultimo. Equivalente a `{ live: true }` en PouchDB.
 
 ```rust
 use rouchdb::{ReplicationOptions, ReplicationEvent};

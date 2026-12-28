@@ -73,6 +73,10 @@ pub trait Adapter: Send + Sync {
 
     fn subscribe(&self) -> Option<tokio::sync::broadcast::Receiver<ChangeNotice>> { None }
 
+    async fn wait_for_changes(&self, opts: ChangesOptions) -> Result<ChangesWait> {
+        Ok(ChangesWait::Unsupported)
+    }
+
     async fn close(&self) -> Result<()> { Ok(()) }
 
     async fn purge(
@@ -177,7 +181,13 @@ This distinction is critical for correct replication behavior. When documents ar
 - Supports `limit` to cap the number of results, `descending` for reverse order, and `doc_ids` to filter by specific document IDs.
 - The `last_seq` in the response can be passed as `since` in the next call for incremental polling.
 
-**`subscribe` (optional):** an adapter that can announce its changes returns a `tokio::sync::broadcast::Receiver<ChangeNotice>` and sends one `ChangeNotice::new(seq, doc_id)` per changed document once the write is committed (visible to readers); local documents are not announced. The default returns `None`. Live changes streams and live replication wait on these notices and poll `changes` only for adapters without them. The memory and redb adapters implement it; the HTTP adapter does not. Notices are wake-ups: a subscriber that lags (`RecvError::Lagged`) re-reads the changes feed from its last sequence. An adapter that implements it must also send `ChangeNotice::reset()` (`reset: true`) once `destroy` has emptied the database and renewed its `id`: live replication listens for it on both peers, so a target destroyed while the source is idle is refilled. Adapters without notices have their `id` compared every `poll_interval` instead.
+**`subscribe` (optional):** an adapter that can announce its changes returns a `tokio::sync::broadcast::Receiver<ChangeNotice>` and sends one `ChangeNotice::new(seq, doc_id)` per changed document once the write is committed (visible to readers); local documents are not announced. The default returns `None`. Live changes streams and live replication wait on these notices. For adapters without them, live changes streams poll `changes`, and live replication uses `wait_for_changes`. The memory and redb adapters implement it; the HTTP adapter does not. Notices are wake-ups: a subscriber that lags (`RecvError::Lagged`) re-reads the changes feed from its last sequence. An adapter that implements it must also send `ChangeNotice::reset()` (`reset: true`) once `destroy` has emptied the database and renewed its `id`: live replication listens for it on both peers, so a target destroyed while the source is idle is refilled. Adapters without notices have their `id` compared every `poll_interval` instead.
+
+**`wait_for_changes` (optional):** for an adapter without notices that can wait for a change, as the HTTP adapter does with CouchDB's `feed=longpoll`. Live replication calls it once it has caught up with a source:
+
+- It returns `ChangesWait::Changed` when the feed has something after `opts.since`, and `ChangesWait::TimedOut` when nothing came up for a while. The replication then reads the feed again, so a `Changed` too many does no harm.
+- Only `since`, `doc_ids` and `selector` of the options count.
+- The default returns `ChangesWait::Unsupported`: the source is read every `poll_interval`. The same happens after an error (an error of a wait does not end the replication) or an answer without changes in less than 5 seconds. After three errors in a row, the source is polled for 5 minutes before the next wait.
 
 **Dropped futures:** any method may be cancelled by dropping its future midway, as a cancelled live replication or a `tokio::time::timeout` does. The database must stay consistent: a write is then either stored completely or not at all, and may still finish in the background.
 

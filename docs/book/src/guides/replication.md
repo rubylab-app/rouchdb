@@ -127,7 +127,7 @@ let opts = ReplicationOptions {
 | `checkpoint` | `true` | Set to `false` to disable checkpoint saving. Each replication will start from the beginning (or `since`). |
 | `live` | `false` | Enable continuous replication that keeps running and picks up new changes. |
 | `retry` | `false` | Automatically retry on network or transient errors (live mode). |
-| `poll_interval` | 500ms | How frequently to poll for new changes in live mode, for a source that cannot announce them (a remote CouchDB), and to check the identity of such a target. A local source (memory, redb) wakes the replication up on each change instead. `Duration::ZERO` means the default; `Duration::MAX` never polls. |
+| `poll_interval` | 500ms | How frequently to read the changes of a source that can neither announce them (memory, redb) nor wait for them (CouchDB, with [long polls](#waiting-for-changes)), and to check the identity of a target that cannot announce a reset. Zero means the default, and `Duration::MAX` never polls. |
 | `back_off_function` | `None` | Custom backoff function for retries. Receives retry count, returns delay. |
 
 ## Filtered Replication
@@ -305,7 +305,7 @@ while let Ok(event) = rx.try_recv() {
 
 ## Live (Continuous) Replication
 
-Live replication keeps running in the background, replicating new changes as they happen: a local source (memory, redb) announces each committed change, a remote one is polled every `poll_interval`. This is the equivalent of PouchDB's `{ live: true }` option.
+Live replication keeps running in the background, replicating new changes as they happen: a local source (memory, redb) announces each committed change, a remote one is asked to [wait for the next one](#waiting-for-changes). This is the equivalent of PouchDB's `{ live: true }` option.
 
 If a **local** database (memory, redb) at either end is destroyed (and maybe reused) while the replication runs, the replication notices it and starts over, copying every document of the source again, even when the source is idle. This automatic recovery does **not** cover a **remote** database: see [Re-creating a remote database](#re-creating-a-remote-database).
 
@@ -343,6 +343,21 @@ tokio::spawn(async move {
 // ... later, when you want to stop:
 handle.cancel();
 ```
+
+### Waiting for Changes
+
+While there is nothing to copy from a remote CouchDB, the replication keeps one request open (`_changes?feed=longpoll`), which CouchDB answers as soon as there is a change. It is sent again every 25 seconds, or half of `HttpAdapterOptions::read_timeout` if that is less, so an idle replication sends a few requests per minute whatever its `poll_interval`. One second into each of them the changes are also read once: CouchDB can miss a write made at the moment a request starts, and would only report it with the next write or after the 25 seconds.
+
+If those requests fail, for example because a proxy does not allow them, the replication reads the changes every `poll_interval` instead and tries again after some minutes. To always do that, turn them off:
+
+```rust
+let remote = Database::from_adapter(Arc::new(HttpAdapter::with_options(
+    "http://localhost:5984/mydb",
+    HttpAdapterOptions { longpoll: false, ..Default::default() },
+)));
+```
+
+A client of your own (`HttpAdapter::with_client`) needs a read timeout of more than 25 seconds, or none, for these requests.
 
 ### ReplicationHandle
 

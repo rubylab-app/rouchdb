@@ -43,7 +43,7 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 
 // Re-export core types
-pub use rouchdb_core::adapter::{Adapter, ChangeNotice};
+pub use rouchdb_core::adapter::{Adapter, ChangeNotice, ChangesWait};
 pub use rouchdb_core::document::*;
 pub use rouchdb_core::error::{Result, RouchError};
 pub use rouchdb_core::json::MAX_NESTING_DEPTH;
@@ -336,6 +336,10 @@ impl Adapter for PluginAdapter {
 
     fn subscribe(&self) -> Option<tokio::sync::broadcast::Receiver<ChangeNotice>> {
         self.inner.subscribe()
+    }
+
+    async fn wait_for_changes(&self, opts: ChangesOptions) -> Result<ChangesWait> {
+        self.inner.wait_for_changes(opts).await
     }
 
     async fn close(&self) -> Result<()> {

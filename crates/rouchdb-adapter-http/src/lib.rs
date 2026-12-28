@@ -13,7 +13,7 @@ use async_trait::async_trait;
 use reqwest::{Client, ClientBuilder};
 use serde::{Deserialize, Serialize};
 
-use rouchdb_core::adapter::Adapter;
+use rouchdb_core::adapter::{Adapter, ChangesWait};
 use rouchdb_core::document::*;
 use rouchdb_core::error::{Result, RouchError};
 use rouchdb_core::json::MAX_NESTING_DEPTH;
@@ -253,6 +253,11 @@ pub struct HttpAdapterOptions {
     /// request fails, so a stalled server cannot hang a replication forever.
     /// It bounds inactivity, not the total duration of large transfers.
     pub read_timeout: Duration,
+    /// Let live replication from this database wait for changes with
+    /// CouchDB's `feed=longpoll` (the default), which keeps one request
+    /// open while there are none. `false` asks for changes every
+    /// `poll_interval` instead.
+    pub longpoll: bool,
 }
 
 impl Default for HttpAdapterOptions {
@@ -261,8 +266,24 @@ impl Default for HttpAdapterOptions {
             skip_setup: false,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             read_timeout: DEFAULT_READ_TIMEOUT,
+            longpoll: true,
         }
     }
+}
+
+/// The longest `timeout` of a long poll. An idle wait is silent, so it also
+/// has to end before the client's read timeout.
+const MAX_LONGPOLL_TIMEOUT: Duration = Duration::from_secs(25);
+
+/// How long after a long poll starts the changes are read once without
+/// waiting (or half of its `timeout`, if that is less). CouchDB reads the feed
+/// and starts listening for updates at the same time: a write in between is
+/// not noticed until the next one or the timeout.
+const LONGPOLL_RECHECK: Duration = Duration::from_secs(1);
+
+/// The `timeout` of a long poll sent by a client with this read timeout.
+fn longpoll_timeout(read_timeout: Duration) -> Duration {
+    (read_timeout / 2).clamp(Duration::from_millis(1), MAX_LONGPOLL_TIMEOUT)
 }
 
 /// The reqwest client builder used by default, with the given timeouts.
@@ -280,6 +301,8 @@ pub struct HttpAdapter {
     client: Client,
     base_url: String,
     skip_setup: bool,
+    /// The `timeout` of a long poll; `None` to not use them.
+    longpoll: Option<Duration>,
     /// Set once the remote database is known to exist; replaced by a fresh
     /// cell when the database is destroyed, so it is created again on the
     /// next use.
@@ -305,17 +328,23 @@ impl HttpAdapter {
             .unwrap_or_default();
         let mut adapter = Self::with_client(url, client);
         adapter.skip_setup = opts.skip_setup;
+        adapter.longpoll = opts.longpoll.then(|| longpoll_timeout(opts.read_timeout));
         adapter
     }
 
     /// Create a new HTTP adapter with a custom reqwest client. The client's
     /// own timeouts apply (reqwest has none by default).
+    ///
+    /// Live replication from this database waits for changes in requests
+    /// that can be silent for 25 seconds. If the client's read timeout is
+    /// shorter, those waits fail and the replication polls instead.
     pub fn with_client(url: &str, client: Client) -> Self {
         let base_url = url.trim_end_matches('/').to_string();
         Self {
             client,
             base_url,
             skip_setup: false,
+            longpoll: Some(longpoll_timeout(DEFAULT_READ_TIMEOUT)),
             setup: Default::default(),
             id: Default::default(),
         }
@@ -383,6 +412,30 @@ impl HttpAdapter {
 
     fn url(&self, path: &str) -> String {
         format!("{}/{}", self.base_url, path.trim_start_matches('/'))
+    }
+
+    /// A request for the changes feed. `doc_ids` and `selector` are mutually
+    /// exclusive filters, sent in the body.
+    fn changes_request(
+        &self,
+        mut params: Vec<String>,
+        doc_ids: Option<Vec<String>>,
+        selector: Option<serde_json::Value>,
+    ) -> reqwest::RequestBuilder {
+        let body = if let Some(doc_ids) = doc_ids {
+            params.push("filter=_doc_ids".into());
+            Some(serde_json::json!({ "doc_ids": doc_ids }))
+        } else if let Some(selector) = selector {
+            params.push("filter=_selector".into());
+            Some(serde_json::json!({ "selector": selector }))
+        } else {
+            None
+        };
+        let url = format!("{}?{}", self.url("_changes"), params.join("&"));
+        match body {
+            Some(body) => self.client.post(&url).json(&body),
+            None => self.client.get(&url),
+        }
     }
 
     async fn check_error(&self, response: reqwest::Response) -> Result<reqwest::Response> {
@@ -725,37 +778,11 @@ impl Adapter for HttpAdapter {
             params.push("style=all_docs".into());
         }
 
-        // Determine which filter to use — doc_ids and selector are mutually exclusive
-        let use_post = opts.doc_ids.is_some() || opts.selector.is_some();
-        if opts.doc_ids.is_some() {
-            params.push("filter=_doc_ids".into());
-        } else if opts.selector.is_some() {
-            params.push("filter=_selector".into());
-        }
-
-        let url = format!("{}?{}", self.url("_changes"), params.join("&"));
-
-        let resp = if use_post {
-            let body = if let Some(doc_ids) = opts.doc_ids {
-                serde_json::json!({ "doc_ids": doc_ids })
-            } else if let Some(selector) = opts.selector {
-                serde_json::json!({ "selector": selector })
-            } else {
-                serde_json::json!({})
-            };
-            self.client
-                .post(&url)
-                .json(&body)
-                .send()
-                .await
-                .map_err(transport_error)?
-        } else {
-            self.client
-                .get(&url)
-                .send()
-                .await
-                .map_err(transport_error)?
-        };
+        let resp = self
+            .changes_request(params, opts.doc_ids, opts.selector)
+            .send()
+            .await
+            .map_err(transport_error)?;
 
         let resp = self.check_error(resp).await?;
         let result: CouchDbChangesResponse = read_json(resp).await?;
@@ -786,6 +813,63 @@ impl Adapter for HttpAdapter {
                 .collect(),
             parse_seq(&result.last_seq),
         ))
+    }
+
+    async fn wait_for_changes(&self, opts: ChangesOptions) -> Result<ChangesWait> {
+        let Some(timeout) = self.longpoll else {
+            return Ok(ChangesWait::Unsupported);
+        };
+        self.ensure_setup().await?;
+        let since = format!("since={}", opts.since.to_query_string());
+        let limit_param = "limit=1".to_string();
+        let recheck = self.changes_request(
+            vec![since.clone(), limit_param.clone()],
+            opts.doc_ids.clone(),
+            opts.selector.clone(),
+        );
+        // No `heartbeat`: in CouchDB it replaces the timeout, and the
+        // request would stay open until a change arrives.
+        let params = vec![
+            "feed=longpoll".to_string(),
+            since,
+            limit_param,
+            format!("timeout={}", timeout.as_millis()),
+        ];
+        // CouchDB's timeout starts again after every update of the
+        // database, even one that the filter excludes.
+        let limit = timeout + timeout / 5;
+        let request = self
+            .changes_request(params, opts.doc_ids, opts.selector)
+            // Instead of a shorter one that the client may have.
+            .timeout(limit * 2);
+        let started = tokio::time::Instant::now();
+        let read = async |request: reqwest::RequestBuilder| {
+            let resp = request.send().await.map_err(transport_error)?;
+            let resp = self.check_error(resp).await?;
+            read_json::<CouchDbChangesResponse>(resp).await
+        };
+        let mut reply = std::pin::pin!(read(request));
+        let pause = LONGPOLL_RECHECK.min(timeout / 2);
+        let reply = match tokio::time::timeout(pause, &mut reply).await {
+            Ok(reply) => Ok(reply),
+            Err(_) => {
+                // If this fails, the long poll still decides.
+                let missed = tokio::time::timeout(pause, read(recheck)).await;
+                if matches!(missed, Ok(Ok(feed)) if !feed.results.is_empty()) {
+                    return Ok(ChangesWait::Changed);
+                }
+                let left = limit.saturating_sub(started.elapsed());
+                tokio::time::timeout(left, reply).await
+            }
+        };
+        match reply {
+            Err(_) => Ok(ChangesWait::TimedOut),
+            Ok(Err(e)) => Err(e),
+            Ok(Ok(feed)) if !feed.results.is_empty() => Ok(ChangesWait::Changed),
+            // The server did not wait (it may ignore `feed`).
+            Ok(Ok(_)) if started.elapsed() < timeout / 2 => Ok(ChangesWait::Unsupported),
+            Ok(Ok(_)) => Ok(ChangesWait::TimedOut),
+        }
     }
 
     async fn revs_diff(&self, revs: HashMap<String, Vec<String>>) -> Result<RevsDiffResponse> {
@@ -2567,6 +2651,242 @@ mod tests {
             .await
             .expect("request to a stalled server never timed out");
         assert!(result.is_err());
+    }
+
+    // -- Long polls -------------------------------------------------------
+
+    use rouchdb_core::adapter::ChangesWait;
+    use rouchdb_core::document::ChangesOptions;
+    use std::time::Duration;
+
+    /// Waits of 100 ms.
+    fn impatient(url: &str) -> HttpAdapter {
+        HttpAdapter::with_options(
+            url,
+            super::HttpAdapterOptions {
+                skip_setup: true,
+                read_timeout: Duration::from_millis(200),
+                ..Default::default()
+            },
+        )
+    }
+
+    /// Answers every request with `first` at once and then `rest`, each
+    /// after `delay`, until the client goes away.
+    async fn slow_server(first: String, rest: &'static str, delay: Duration) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let first = first.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    let _ = socket.read(&mut buf).await;
+                    let mut next = first.as_str();
+                    while socket.write_all(next.as_bytes()).await.is_ok() {
+                        tokio::time::sleep(delay).await;
+                        next = rest;
+                    }
+                });
+            }
+        });
+        format!("http://{addr}/db")
+    }
+
+    #[test]
+    fn the_wait_is_shorter_than_the_read_timeout() {
+        let ms = Duration::from_millis;
+        assert_eq!(super::longpoll_timeout(ms(60_000)), ms(25_000));
+        assert_eq!(super::longpoll_timeout(ms(600_000)), ms(25_000));
+        assert_eq!(super::longpoll_timeout(ms(30_000)), ms(15_000));
+        assert_eq!(super::longpoll_timeout(ms(200)), ms(100));
+        // `timeout=0` would not wait.
+        assert_eq!(super::longpoll_timeout(ms(0)), ms(1));
+    }
+
+    #[tokio::test]
+    async fn waits_send_a_long_poll() {
+        let changed =
+            r#"{"results":[{"seq":"3-x","id":"b","changes":[{"rev":"1-x"}]}],"last_seq":"3-x"}"#;
+        let (url, requests) =
+            scripted_server((0..3).map(|_| ("200 OK", changed.into())).collect()).await;
+        let db = adapter_at(&url);
+        let since = Seq::Str("2-g1AAAA".into());
+        for (doc_ids, selector) in [
+            (None, None),
+            (Some(vec!["b".to_string()]), None),
+            (None, Some(serde_json::json!({"v": 1}))),
+        ] {
+            let wait = db
+                .wait_for_changes(ChangesOptions {
+                    since: since.clone(),
+                    doc_ids,
+                    selector,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            assert_eq!(wait, ChangesWait::Changed);
+        }
+
+        let requests = requests.lock().unwrap();
+        let base = [
+            ("feed", "longpoll"),
+            ("since", "2-g1AAAA"),
+            ("limit", "1"),
+            ("timeout", "25000"),
+        ];
+        assert_eq!(requests[0].line(), "GET /db/_changes");
+        assert_eq!(requests[0].query, query(&base));
+        let filters = [
+            ("_doc_ids", serde_json::json!({"doc_ids": ["b"]})),
+            ("_selector", serde_json::json!({"selector": {"v": 1}})),
+        ];
+        for (request, (filter, body)) in requests[1..].iter().zip(filters) {
+            assert_eq!(request.line(), "POST /db/_changes");
+            let mut expected = base.to_vec();
+            expected.push(("filter", filter));
+            assert_eq!(request.query, query(&expected));
+            assert_eq!(request.json(), body);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_wait_without_changes_times_out() {
+        let empty = r#"{"results":[],"last_seq":"2-x"}"#;
+        // As CouchDB does: the headers at once and the end after the timeout.
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            empty.len()
+        );
+        let url = slow_server(head.clone(), empty, Duration::from_millis(100)).await;
+        let wait = |url: String| async move {
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                impatient(&url).wait_for_changes(ChangesOptions::default()),
+            )
+            .await
+            .expect("the wait did not end")
+        };
+        assert_eq!(wait(url).await.unwrap(), ChangesWait::TimedOut);
+
+        // The server keeps the request open past the timeout.
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n";
+        let url = slow_server(head.into(), "\n", Duration::from_millis(20)).await;
+        assert_eq!(wait(url).await.unwrap(), ChangesWait::TimedOut);
+        assert_eq!(
+            wait(hung_server().await).await.unwrap(),
+            ChangesWait::TimedOut
+        );
+    }
+
+    /// CouchDB can miss a write made just after the long poll starts.
+    #[tokio::test]
+    async fn a_change_that_the_long_poll_missed_is_found() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        tokio::spawn(async move {
+            // The long poll is never answered; any other request is.
+            let mut open = Vec::new();
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 8192];
+                let n = socket.read(&mut buf).await.unwrap();
+                let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+                if !request.contains("feed=longpoll") {
+                    let body = r#"{"results":[{"seq":3,"id":"b","changes":[{"rev":"1-x"}]}],"last_seq":3}"#;
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                        body.len()
+                    );
+                    socket.write_all((head + body).as_bytes()).await.unwrap();
+                }
+                seen.lock().unwrap().push(request);
+                open.push(socket);
+            }
+        });
+        let db = adapter_at(&url);
+        let wait = db.wait_for_changes(ChangesOptions {
+            since: Seq::Num(2),
+            doc_ids: Some(vec!["b".into()]),
+            ..Default::default()
+        });
+        let wait = tokio::time::timeout(Duration::from_secs(10), wait).await;
+        assert_eq!(wait.unwrap().unwrap(), ChangesWait::Changed);
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        let line = "POST /db/_changes?since=2&limit=1&filter=_doc_ids HTTP/1.1\r\n";
+        assert!(requests[1].starts_with(line), "{}", requests[1]);
+        assert!(
+            requests[1].ends_with(r#"{"doc_ids":["b"]}"#),
+            "{}",
+            requests[1]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_server_that_does_not_wait_is_unsupported() {
+        let (url, requests) = scripted_server(vec![
+            ("200 OK", r#"{"results":[],"last_seq":2}"#.into()),
+            (
+                "504 Gateway Timeout",
+                r#"{"error":"timeout","reason":"proxy"}"#.into(),
+            ),
+        ])
+        .await;
+        let db = adapter_at(&url);
+        assert_eq!(
+            db.wait_for_changes(ChangesOptions::default())
+                .await
+                .unwrap(),
+            ChangesWait::Unsupported
+        );
+        assert!(
+            db.wait_for_changes(ChangesOptions::default())
+                .await
+                .is_err()
+        );
+
+        // Turned off: nothing is sent.
+        let off = HttpAdapter::with_options(
+            &url,
+            super::HttpAdapterOptions {
+                longpoll: false,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            off.wait_for_changes(ChangesOptions::default())
+                .await
+                .unwrap(),
+            ChangesWait::Unsupported
+        );
+        assert_eq!(requests.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_shorter_total_timeout_of_the_client_does_not_cut_the_wait() {
+        let changed = r#"{"results":[{"seq":1,"id":"b","changes":[{"rev":"1-x"}]}],"last_seq":1}"#;
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            changed.len()
+        );
+        let url = slow_server(head, changed, Duration::from_millis(300)).await;
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_millis(100))
+            .build()
+            .unwrap();
+        let mut db = HttpAdapter::with_client(&url, client);
+        db.skip_setup = true;
+        assert_eq!(
+            db.wait_for_changes(ChangesOptions::default())
+                .await
+                .unwrap(),
+            ChangesWait::Changed
+        );
     }
 
     #[test]
