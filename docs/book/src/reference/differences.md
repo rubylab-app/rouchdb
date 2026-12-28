@@ -59,9 +59,13 @@ was written with, through storage, replication and the HTTP adapter: big
 integers round-trip with CouchDB, and decimals are kept more precisely than
 by CouchDB, which rewrites them as doubles (`1.50` as `1.5`, `-0.0` as
 `0.0`). It turns on `serde_json`'s
-`arbitrary_precision` for the whole build: numbers then compare by their
-text (`1.0` is not `1.00`), and revision ids of documents holding such
-numbers differ from those computed without the feature. See
+`arbitrary_precision` for the whole build: `serde_json::Number` values then
+compare by their text in your own code (`1.0` is not `1.00`), and revision ids
+of documents holding such numbers differ from those computed without the
+feature. Queries and views compare numbers as CouchDB does in both modes:
+integers of any size by their exact value and decimals as doubles (`1.5`
+equals `1.50`). `1e400`, which CouchDB rejects, has its exact value. The
+built-in `_sum` and `_stats` still return results beyond `u64` as doubles. See
 [Installation](../getting-started/installation.md#exact-numbers); pinned by
 `big_numbers.rs`.
 

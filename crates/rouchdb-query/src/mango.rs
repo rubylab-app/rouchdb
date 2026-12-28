@@ -747,18 +747,15 @@ impl Cond {
             Cond::BeginsWith(prefix) => value.as_str().is_some_and(|s| s.starts_with(prefix)),
             Cond::Size(n) => value.as_array().is_some_and(|a| a.len() as u64 == *n),
             Cond::Mod(divisor, remainder) => {
-                // i128 so that i64::MIN % -1 (and u64 values) cannot overflow.
-                let n = value
-                    .as_i64()
-                    .map(i128::from)
-                    .or_else(|| value.as_u64().map(i128::from));
-                n.is_some_and(|n| n % i128::from(*divisor) == i128::from(*remainder))
+                let n = value.as_number().and_then(|n| rem(n, *divisor));
+                n == Some(i128::from(*remainder))
             }
             Cond::All(args) => match value {
                 Value::Array(items) => {
                     // Like CouchDB, membership is exact term equality
                     // (`lists:member`): 50.0 is not an element of [50].
-                    let has_args = !args.is_empty() && args.iter().all(|a| items.contains(a));
+                    let has_args = !args.is_empty()
+                        && args.iter().all(|a| items.iter().any(|i| same_term(i, a)));
                     // {"$all": [[1, 2]]} also matches the array [1, 2]
                     // itself, compared with Erlang's `==` (50.0 == 50).
                     let is_args =
@@ -785,11 +782,7 @@ impl Cond {
 /// (`50 == 50.0`), everything else must be identical.
 fn value_eq(a: &Value, b: &Value) -> bool {
     match (a, b) {
-        (Value::Number(x), Value::Number(y)) => match (x.as_i64(), y.as_i64()) {
-            (Some(x), Some(y)) => x == y,
-            _ if x.is_u64() && y.is_u64() => x.as_u64() == y.as_u64(),
-            _ => x.as_f64() == y.as_f64(),
-        },
+        (Value::Number(_), Value::Number(_)) => collate(a, b) == Ordering::Equal,
         (Value::Array(x), Value::Array(y)) => {
             x.len() == y.len() && x.iter().zip(y).all(|(x, y)| value_eq(x, y))
         }
@@ -801,6 +794,55 @@ fn value_eq(a: &Value, b: &Value) -> bool {
         }
         _ => a == b,
     }
+}
+
+/// Erlang's `=:=` on JSON terms: like [`value_eq`], but an integer is never a
+/// float (`50 =/= 50.0`).
+fn same_term(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => {
+            is_integer(x) == is_integer(y) && collate(a, b) == Ordering::Equal
+        }
+        (Value::Array(x), Value::Array(y)) => {
+            x.len() == y.len() && x.iter().zip(y).all(|(x, y)| same_term(x, y))
+        }
+        (Value::Object(x), Value::Object(y)) => {
+            x.len() == y.len()
+                && x.iter()
+                    .zip(y)
+                    .all(|((kx, vx), (ky, vy))| kx == ky && same_term(vx, vy))
+        }
+        _ => a == b,
+    }
+}
+
+/// Whether a number is an integer literal, of any size.
+fn is_integer(n: &serde_json::Number) -> bool {
+    // Beyond `i64`, `u64` and `f64` only serde_json's `arbitrary_precision`
+    // has numbers, and it keeps their text.
+    n.is_i64() || n.is_u64() || (!n.is_f64() && !n.to_string().contains(['.', 'e', 'E']))
+}
+
+/// The remainder of an integer of any size, with the sign of the integer
+/// (Erlang's `rem`). `None` if `n` is not an integer.
+fn rem(n: &serde_json::Number, divisor: i64) -> Option<i128> {
+    // i128 so that i64::MIN % -1 (and u64 values) cannot overflow.
+    let divisor = i128::from(divisor);
+    if let Some(n) = n.as_i64() {
+        return Some(i128::from(n) % divisor);
+    }
+    if let Some(n) = n.as_u64() {
+        return Some(i128::from(n) % divisor);
+    }
+    if !is_integer(n) {
+        return None;
+    }
+    let text = n.to_string();
+    let digits = text.trim_start_matches('-');
+    let rem = digits.bytes().fold(0, |rem: i128, digit| {
+        (rem * 10 + i128::from(digit - b'0')) % divisor
+    });
+    Some(if text.starts_with('-') { -rem } else { rem })
 }
 
 /// `$in`: on an array field, any element equals any argument.

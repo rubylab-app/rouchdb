@@ -2,9 +2,9 @@
 
 CouchDB defines a specific ordering for JSON values that differs from naive
 lexicographic comparison of serialized JSON strings. This ordering is inherited
-from Erlang's term comparison and is used everywhere keys are compared: view
-indexes, `_all_docs` key ranges, Mango query evaluation, and internal storage
-engine key encoding.
+from Erlang's term comparison and is used wherever JSON values are compared:
+view keys and key ranges, and Mango selectors, sorting and indexes. (Document
+ids are plain strings: the storage engine and `_all_docs` compare their bytes.)
 
 RouchDB implements this ordering in `rouchdb-core/src/collation.rs`.
 
@@ -49,6 +49,19 @@ All nulls are equal.
 Compared by exact numeric value: integers beyond 2^53 are not rounded, an
 integer and a float are compared exactly, and `-0.0` equals `0`.
 `-100 < -1 < 0 < 1 < 1.5 < 2`.
+
+The value of a number is the one CouchDB gives it:
+
+1. An integer literal has its exact value, whatever its size.
+2. A decimal or exponent literal has the value of its nearest `f64`: `1.5`
+   equals `1.50`, and `0.1` equals `0.10000000000000000001`.
+3. A decimal or exponent literal beyond the `f64` range, such as `1e400`
+   (CouchDB rejects it), has its exact value.
+
+Integers beyond `i64`/`u64` and decimals beyond `f64` only exist with the
+[`arbitrary-precision`](../getting-started/installation.md#exact-numbers)
+feature; without it, `serde_json` rounds the former to `f64` and rejects the
+latter. An exponent that does not fit an `i64` is clamped to its range.
 
 ### String
 
@@ -116,10 +129,11 @@ assert_eq!(collate(&json!([1, 2]), &json!([1, 3])), Ordering::Less);
 
 ## Indexable String Encoding
 
-Storage engines like redb store keys as byte arrays and compare them
-lexicographically. To preserve CouchDB collation order in a byte-ordered
-key-value store, JSON values must be encoded into strings that sort
-lexicographically in the same order as `collate`.
+Key-value stores compare keys as byte arrays. To preserve CouchDB collation
+order in such a store, JSON values must be encoded into strings that sort
+lexicographically in the same order as `collate`. RouchDB itself does not store
+these encodings (view and Mango indexes are kept in memory as JSON values, and
+sorted with `collate`); the function is for code that needs sortable keys.
 
 ```rust
 pub fn to_indexable_string(v: &Value) -> String
@@ -160,17 +174,25 @@ round-trips):
 **Positive numbers:** `"2"`, the exponent plus 500 in 3 digits, then the
 significant digits.
 
+**Exponents beyond the `f64` range** (more than 308) do not fit that field.
+They are written as `"9"` and the exponent in 19 digits in a positive number,
+and as `"0"` and `i64::MAX` minus the exponent in 19 digits in a negative one.
+The field of any other number is between `176` and `824`, so these sort last
+and first.
+
 **Negative numbers:** `"0"`, 500 minus the exponent in 3 digits, then the
 nines' complement of the significant digits, then `":"` (which sorts after
 every digit), so that numbers closer to zero sort later.
 
 ```
--100      ->  "3" + "0" + "498" + "8:"   (sorts first)
+-1e400    ->  "3" + "0" + "0" + "9223372036854775407" + "8:"
+-100      ->  "3" + "0" + "498" + "8:"
 -1        ->  "3" + "0" + "500" + "8:"
  0        ->  "3" + "1"
  1        ->  "3" + "2" + "500" + "1"
  1.5      ->  "3" + "2" + "500" + "15"
- 100      ->  "3" + "2" + "502" + "1"    (sorts last)
+ 100      ->  "3" + "2" + "502" + "1"
+ 1e400    ->  "3" + "2" + "9" + "0000000000000000400" + "1"
 ```
 
 (each followed by the `\0` terminator).
@@ -188,15 +210,8 @@ Objects encode alternating keys and values in map order.
 
 ### Views
 
-Map/reduce views emit keys that are stored in sorted order. The storage
-engine must compare these keys in CouchDB collation order. By encoding
-them with `to_indexable_string`, ordinary byte-level comparison produces the
-correct ordering.
-
-### `_all_docs` Key Ranges
-
-The `startkey`/`endkey` parameters on `_all_docs` use CouchDB collation. The
-adapter encodes the boundary values and performs byte-range scans.
+Map/reduce views sort the keys they emit with `collate`, and use it for key
+ranges and to group equal keys.
 
 ### Mango Queries
 
