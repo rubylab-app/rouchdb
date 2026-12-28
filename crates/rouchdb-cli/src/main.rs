@@ -1,3 +1,9 @@
+// clap's derive generates one function that builds every subcommand, and its
+// unoptimized stack frame is over the limit of a lint that is new in clippy
+// after 1.98 (older versions do not know its name). The CLI runs on large
+// stacks.
+#![allow(unknown_lints, clippy::large_unopt_stack_frames)]
+
 use std::collections::HashMap;
 use std::io::{self, BufWriter, Write};
 use std::process;

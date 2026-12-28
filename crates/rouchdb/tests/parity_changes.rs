@@ -101,8 +101,8 @@ async fn live_changes_filter_allows_all() {
         .unwrap();
 
     let ids: Vec<String> = vec![e1.id, e2.id];
-    assert!(ids.contains(&"a".to_string()));
-    assert!(ids.contains(&"b".to_string()));
+    assert!(ids.iter().any(|id| id == "a"));
+    assert!(ids.iter().any(|id| id == "b"));
 
     handle.cancel();
 }

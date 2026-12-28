@@ -369,7 +369,7 @@ async fn cookie_login_against_couchdb() {
     let session = auth.login(&couch.user, &couch.password).await.unwrap();
     assert!(session.ok);
     assert_eq!(session.user_ctx.name.as_deref(), Some(couch.user.as_str()));
-    assert!(session.user_ctx.roles.contains(&"_admin".to_string()));
+    assert!(session.user_ctx.roles.iter().any(|r| r == "_admin"));
 
     // The cookie authenticates later requests.
     let current = auth.get_session().await.unwrap();
