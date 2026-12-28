@@ -74,6 +74,8 @@ let err = db.get("user:1").await;
 assert!(err.is_err());
 ```
 
+Para restaurar un documento eliminado, escribelo de nuevo **sin revision**: `db.put("user:1", datos)`. Como en CouchDB, una escritura que indica una revision de un documento eliminado, incluso la de la propia eliminacion, devuelve `Conflict`.
+
 ## Operaciones en lote
 
 `bulk_docs` escribe multiples documentos en una sola operacion:

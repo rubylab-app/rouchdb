@@ -418,3 +418,45 @@ async fn after_write_sees_docs_replicated_to_couchdb() {
     assert!(result.ok, "{:?}", result.errors);
     assert_eq!(counter.0.load(std::sync::atomic::Ordering::SeqCst), 3);
 }
+
+/// Issue 45: a fully deleted document is only re-created without a revision.
+/// The same writes give the same results on CouchDB and on a local database.
+#[tokio::test]
+#[ignore = "requires CouchDB"]
+async fn edits_of_a_deleted_document_match_couchdb() {
+    let url = fresh_remote_db("deleted_edits").await;
+    let mut outcomes = Vec::new();
+    for db in [Database::http(&url), Database::memory("local")] {
+        let r1 = db.put("d", serde_json::json!({"v": 1})).await.unwrap();
+        let tomb = db.remove("d", &r1.rev.unwrap()).await.unwrap().rev.unwrap();
+        let mut results = Vec::new();
+        let update = db.update("d", &tomb, serde_json::json!({"v": 2})).await;
+        results.push(format!("{:?}", update.map(|r| r.ok)));
+        for body in [
+            serde_json::json!({"_id": "d", "_rev": tomb, "v": 2}),
+            serde_json::json!({"_id": "d", "_rev": tomb, "_deleted": true}),
+            serde_json::json!({"_id": "d", "_deleted": true}),
+        ] {
+            let doc = Document::from_json(body).unwrap();
+            let res = db
+                .bulk_docs(vec![doc], BulkDocsOptions::new())
+                .await
+                .unwrap();
+            results.push(format!("{:?}", res[0].error));
+        }
+        let att = db
+            .put_attachment("d", "a.txt", &tomb, b"x".to_vec(), "text/plain")
+            .await;
+        results.push(format!("{:?}", att.map(|r| r.ok)));
+        let back = db.put("d", serde_json::json!({"v": 3})).await.unwrap();
+        results.push(back.rev.unwrap());
+        outcomes.push(results);
+    }
+    assert_eq!(outcomes[0][0], "Err(Conflict)");
+    assert_eq!(outcomes[0][1..4], ["Some(\"conflict\")"; 3]);
+    assert_eq!(outcomes[0][4], "Err(Conflict)");
+    assert!(outcomes[0][5].starts_with("3-"));
+    // Revision ids are not comparable between CouchDB and RouchDB.
+    assert_eq!(outcomes[0][..5], outcomes[1][..5]);
+    assert!(outcomes[1][5].starts_with("3-"));
+}

@@ -12,8 +12,13 @@ This project follows [Semantic Versioning](https://semver.org/). Since we are pr
 
 - **`rouchdb-cli` is published on crates.io**: `cargo install rouchdb-cli` installs the `rouchdb` command-line tool (including `rouchdb migrate`) without cloning the repository. It has its own crate README and follows the workspace version. `rouchdb-server`, `rouchdb-bench` and `rouchdb-compat-tests` stay unpublished.
 
+### Changed
+
+- **Breaking: editing a deleted document with the revision of its deletion is a conflict**, as in CouchDB ([#45](https://github.com/rubylab-app/rouchdb/issues/45)). `update`, `remove`, `bulk_docs` and attachment writes that name a revision of a fully deleted document now report `conflict` on the memory and redb adapters and in `rouchdb-server`; they used to accept the revision of the deletion, as PouchDB does. To restore a document, write it without a revision: `db.put(id, body)` (in the CLI, `rouchdb put` without `--rev`). Replicated writes and existing databases are not affected.
+
 ### Fixed
 
+- **Editing a revision of generation `u64::MAX` no longer overflows** ([#43](https://github.com/rubylab-app/rouchdb/issues/43)). A made-up or replicated revision of that generation caused a panic in debug builds and a wrapped generation in release builds. An edit of a stored one is now a `bad_request` ("Revision generation limit reached"), an unknown one is a `conflict`, and the other documents of a `_bulk_docs` are written. Such a document can still be read, replicated and purged.
 - **A power cut no longer leaves a redb file that cannot be opened** ([#39](https://github.com/rubylab-app/rouchdb/issues/39)). If power was lost while the file was growing, every later `RedbAdapter::open` could panic inside redb; if it was lost while the file was being created, `open` failed with `invalid data` until the file was deleted. No committed data was lost in either case. The new length is now synced before anything that depends on it (one more sync each time the file grows, not on each commit), and an interrupted creation is recognized and started again on the next `open`. The file format does not change. Files already stranded by an earlier version are not repaired.
 - Opening a file that is not a redb database, or upgrading one that is empty, returns an error that names the file and says so, instead of `I/O error: invalid data`.
 
