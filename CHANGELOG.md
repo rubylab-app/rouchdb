@@ -6,7 +6,9 @@ This project follows [Semantic Versioning](https://semver.org/). Since we are pr
 
 ---
 
-## [Unreleased]
+## [0.6.0] - 2026-12-28
+
+**Files written by rouchdb 0.5 or earlier must be converted once**, with `rouchdb migrate`, before this version opens them, and older versions cannot open them afterwards (see Changed). This release also follows CouchDB more closely: write validators, conflicts on deleted documents, Mango indexes per design document and attachments in embedded documents. PouchDB can connect to `rouchdb-server`, and live replication from CouchDB copies changes at once. Read the [migration guide](https://github.com/rubylab-app/rouchdb/blob/main/docs/book/src/upgrading/0.5-to-0.6.md) before upgrading.
 
 ### Added
 
