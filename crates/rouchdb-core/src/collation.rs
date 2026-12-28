@@ -116,25 +116,131 @@ fn utf16_units(c: char) -> (u16, u16) {
     }
 }
 
-/// Compare two JSON numbers exactly.
+/// Compare two JSON numbers the way CouchDB does, without rounding:
 ///
-/// `serde_json::Number` can hold `u64`, `i64`, or `f64`. Converting straight
-/// to `f64` (as a naive implementation does) collapses integers larger than
-/// 2^53 onto the same float, making distinct values compare `Equal` and
-/// breaking Mango `$eq`/range queries. Integers are compared via `i128`, an
-/// integer and a float are compared exactly, and `-0.0` equals `0`.
+/// - an integer literal has its exact value, whatever its size;
+/// - a decimal or exponent literal has the value of its nearest `f64`;
+/// - one beyond the `f64` range (CouchDB rejects it) has its exact value.
+///
+/// `-0.0` equals `0`. Only serde_json's `arbitrary_precision` keeps integers
+/// beyond `i64`/`u64` and decimals beyond `f64`; any crate of the build can
+/// turn it on, so the cases are told apart at run time, not with a `cfg`.
 fn compare_numbers(a: &serde_json::Number, b: &serde_json::Number) -> Ordering {
-    match (as_i128(a), as_i128(b)) {
-        (Some(ia), Some(ib)) => ia.cmp(&ib),
-        (Some(ia), None) => compare_int_float(ia, b.as_f64().unwrap_or(0.0)),
-        (None, Some(ib)) => compare_int_float(ib, a.as_f64().unwrap_or(0.0)).reverse(),
-        (None, None) => {
-            let fa = a.as_f64().unwrap_or(0.0);
-            let fb = b.as_f64().unwrap_or(0.0);
-            // JSON numbers are finite, so only -0.0 vs 0.0 needs care, and
-            // partial_cmp treats them as equal.
-            fa.partial_cmp(&fb).unwrap_or(Ordering::Equal)
+    match (NumKey::new(a), NumKey::new(b)) {
+        (NumKey::Int(a), NumKey::Int(b)) => a.cmp(&b),
+        (NumKey::Int(a), NumKey::Float(b)) => compare_int_float(a, b),
+        (NumKey::Float(a), NumKey::Int(b)) => compare_int_float(b, a).reverse(),
+        // JSON numbers are finite, so only -0.0 vs 0.0 needs care, and
+        // partial_cmp treats them as equal.
+        (NumKey::Float(a), NumKey::Float(b)) => a.partial_cmp(&b).unwrap_or(Ordering::Equal),
+        (a, b) => Decimal::from(a).cmp(&Decimal::from(b)),
+    }
+}
+
+/// The value of a number for ordering (see [`compare_numbers`]).
+enum NumKey {
+    /// An integer that fits `i64` or `u64`.
+    Int(i128),
+    /// A decimal or exponent literal within the `f64` range.
+    Float(f64),
+    /// Anything else (only with `arbitrary_precision`).
+    Big(Decimal),
+}
+
+impl NumKey {
+    fn new(n: &serde_json::Number) -> Self {
+        if let Some(i) = as_i128(n) {
+            NumKey::Int(i)
+        } else if let Some(f) = n.as_f64().filter(|_| n.is_f64()) {
+            NumKey::Float(f)
+        } else {
+            NumKey::Big(Decimal::parse(&n.to_string()))
         }
+    }
+}
+
+/// An exact decimal number: `d.ddd × 10^exp`. Zero has no digits.
+#[derive(PartialEq, Eq)]
+struct Decimal {
+    negative: bool,
+    /// Clamped to the range of `i64`.
+    exp: i64,
+    /// Significant digits, without zeros at either end.
+    digits: String,
+}
+
+impl Decimal {
+    /// Parse a JSON number literal (or the output of `{:e}`).
+    fn parse(literal: &str) -> Self {
+        let (negative, literal) = match literal.strip_prefix('-') {
+            Some(rest) => (true, rest),
+            None => (false, literal),
+        };
+        let (mantissa, exp) = literal.split_once(['e', 'E']).unwrap_or((literal, "0"));
+        // Only an exponent that does not fit `i64` fails to parse.
+        let exp = exp.parse::<i64>().unwrap_or(if exp.starts_with('-') {
+            i64::MIN
+        } else {
+            i64::MAX
+        });
+        let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+        let digits = format!("{whole}{fraction}");
+        let significant = digits.trim_start_matches('0');
+        let leading_zeros = digits.len() - significant.len();
+        // The first significant digit is this many places left of the point.
+        let shift = whole.len() as i64 - 1 - leading_zeros as i64;
+        let digits = significant.trim_end_matches('0').to_string();
+        if digits.is_empty() {
+            return Decimal {
+                negative: false,
+                exp: 0,
+                digits,
+            };
+        }
+        Decimal {
+            negative,
+            exp: exp.saturating_add(shift),
+            digits,
+        }
+    }
+}
+
+impl From<NumKey> for Decimal {
+    /// Integers and integral floats have their exact digits; other floats
+    /// those of the shortest representation that round-trips, which orders
+    /// like the float itself.
+    fn from(key: NumKey) -> Self {
+        match key {
+            NumKey::Int(i) => Decimal::parse(&i.to_string()),
+            NumKey::Float(f) if f.fract() == 0.0 => Decimal::parse(&format!("{f:.0}")),
+            NumKey::Float(f) => Decimal::parse(&format!("{f:e}")),
+            NumKey::Big(decimal) => decimal,
+        }
+    }
+}
+
+impl Ord for Decimal {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // -1, 0 or 1.
+        let sign = |d: &Decimal| match (d.digits.is_empty(), d.negative) {
+            (true, _) => 0,
+            (false, true) => -1,
+            (false, false) => 1,
+        };
+        let magnitude = || (self.exp, &self.digits).cmp(&(other.exp, &other.digits));
+        sign(self).cmp(&sign(other)).then_with(|| {
+            if self.negative {
+                magnitude().reverse()
+            } else {
+                magnitude()
+            }
+        })
+    }
+}
+
+impl PartialOrd for Decimal {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
     }
 }
 
@@ -243,48 +349,45 @@ fn encode_string(s: &str, out: &mut String) {
     }
 }
 
-/// Encode a number exactly, so that lexicographic order is numeric order:
+/// The largest decimal exponent of a finite `f64`.
+const MAX_F64_EXP: i64 = 308;
+
+/// Encode a number exactly, so that lexicographic order is numeric order
+/// (the order of [`compare_numbers`]):
 /// - Zero (including `-0.0`): `1`
 /// - Positive: `2` + (exponent + 500, 3 digits) + significant digits
 /// - Negative: `0` + (500 - exponent, 3 digits) + nines' complement of the
 ///   significant digits + `:` (which sorts after every digit)
 ///
-/// Integers (and integral floats) use their exact decimal digits; other
-/// floats use the shortest representation that round-trips, which orders
-/// like the float itself.
+/// An exponent beyond the `f64` range is written as `9` + (exponent, 19
+/// digits) in a positive number and as `0` + (`i64::MAX` - exponent, 19
+/// digits) in a negative one: the three digits of the others are between
+/// 176 and 824, so these sort last and first.
 fn encode_number(n: &serde_json::Number, out: &mut String) {
-    let (negative, digits) = if let Some(i) = as_i128(n) {
-        (i < 0, i.unsigned_abs().to_string())
-    } else {
-        let f = n.as_f64().unwrap_or(0.0);
-        let digits = if f.fract() == 0.0 {
-            format!("{:.0}", f.abs())
-        } else {
-            format!("{:e}", f.abs())
-        };
-        (f < 0.0, digits)
-    };
-
-    // Split into significant digits and a decimal exponent (d.ddd × 10^exp).
-    let (mantissa, exp) = match digits.split_once('e') {
-        Some((m, e)) => (m.replace('.', ""), e.parse::<i32>().unwrap_or(0)),
-        None => (digits.clone(), digits.len() as i32 - 1),
-    };
-    let significant = mantissa.trim_end_matches('0');
-    if significant.is_empty() {
+    let Decimal {
+        negative,
+        exp,
+        digits,
+    } = NumKey::new(n).into();
+    if digits.is_empty() {
         out.push('1');
-        return;
-    }
-
-    if negative {
+    } else if negative {
         out.push('0');
-        out.push_str(&format!("{:03}", 500 - exp));
-        out.extend(significant.bytes().map(|d| char::from(b'9' - (d - b'0'))));
+        if exp > MAX_F64_EXP {
+            out.push_str(&format!("0{:019}", i64::MAX - exp));
+        } else {
+            out.push_str(&format!("{:03}", 500 - exp));
+        }
+        out.extend(digits.bytes().map(|d| char::from(b'9' - (d - b'0'))));
         out.push(':');
     } else {
         out.push('2');
-        out.push_str(&format!("{:03}", 500 + exp));
-        out.push_str(significant);
+        if exp > MAX_F64_EXP {
+            out.push_str(&format!("9{exp:019}"));
+        } else {
+            out.push_str(&format!("{:03}", 500 + exp));
+        }
+        out.push_str(&digits);
     }
 }
 
@@ -595,6 +698,110 @@ mod tests {
         }
     }
 
+    /// Whether serde_json keeps numbers as written. `rouchdb-core` has no
+    /// feature for it: any crate of the build can turn it on.
+    fn arbitrary_precision() -> bool {
+        serde_json::from_str::<Value>("1e400").is_ok()
+    }
+
+    fn num(text: &str) -> Value {
+        serde_json::from_str(text).unwrap()
+    }
+
+    /// Decimals have the value of their nearest `f64`, as in CouchDB.
+    #[test]
+    fn decimals_compare_as_f64() {
+        for (a, b) in [
+            ("1.5", "1.50"),
+            ("0.1", "0.10000000000000000001"),
+            ("1e2", "100"),
+            ("1E+2", "100.0"),
+            ("1e-400", "0"),
+            ("-0", "0"),
+        ] {
+            assert_eq!(collate(&num(a), &num(b)), Ordering::Equal, "{a} {b}");
+            assert_eq!(
+                to_indexable_string(&num(a)),
+                to_indexable_string(&num(b)),
+                "{a} {b}"
+            );
+        }
+    }
+
+    /// Issue 54: numbers beyond `i64`/`u64`/`f64` have their exact value.
+    #[test]
+    fn big_numbers_are_exact() {
+        if !arbitrary_precision() {
+            return;
+        }
+        let digits = |first: &str, len: usize| format!("{first}{}", "0".repeat(len - 1));
+        // Strictly increasing magnitudes.
+        let ascending = [
+            "0".to_string(),
+            "1.5".into(),
+            "9223372036854775807".into(),
+            "9223372036854775809".into(),
+            "18446744073709551615".into(),
+            "18446744073709551616".into(),
+            "18446744073709551617".into(),
+            "18446744073709551620".into(),
+            "36893488147419103232.0".into(),
+            "36893488147419103233".into(),
+            "1e300".into(),
+            digits("1", 302),
+            "1.7976931348623157e308".into(),
+            "1.8e308".into(),
+            digits("2", 309),
+            digits("1", 310),
+            format!("1{}1", "0".repeat(308)),
+            "1e400".into(),
+            "1.5e400".into(),
+            digits("1", 500),
+            digits("1", 501),
+            digits("1", 5000),
+            "1e999999".into(),
+            "1e99999999999999999998".into(),
+            "2e99999999999999999999".into(),
+        ];
+        let signed: Vec<Value> = ascending[1..]
+            .iter()
+            .rev()
+            .map(|n| num(&format!("-{n}")))
+            .chain(ascending.iter().map(|n| num(n)))
+            .collect();
+        for (i, a) in signed.iter().enumerate() {
+            for (j, b) in signed.iter().enumerate() {
+                assert_eq!(collate(a, b), i.cmp(&j), "{a} vs {b}");
+                assert_eq!(
+                    to_indexable_string(a).cmp(&to_indexable_string(b)),
+                    i.cmp(&j),
+                    "encoding of {a} vs {b}"
+                );
+            }
+        }
+        for (a, b) in [
+            ("18446744073709551616", "18446744073709551616.0"),
+            ("1e400", "10e399"),
+            ("1e400", "0.001e403"),
+            // Exponents beyond `i64` are clamped.
+            ("1e99999999999999999998", "1e99999999999999999999"),
+        ] {
+            assert_eq!(collate(&num(a), &num(b)), Ordering::Equal, "{a} {b}");
+        }
+        for (value, encoded) in [
+            ("1e400", "3290000000000000000400"),
+            ("-1e400", "3009223372036854775407"),
+        ] {
+            let got = to_indexable_string(&num(value));
+            let tail = if value.starts_with('-') {
+                "8:\0"
+            } else {
+                "1\0"
+            };
+            assert_eq!(got, format!("{encoded}{tail}"));
+        }
+    }
+
     mod properties {
         use super::*;
         use proptest::prelude::*;
@@ -679,12 +886,27 @@ mod tests {
             ]
         }
 
+        /// Integers beyond `u64` and decimals beyond `f64`. Without
+        /// serde_json's `arbitrary_precision` the former are floats, and the
+        /// numbers that do not parse are replaced.
+        fn big_number() -> impl Strategy<Value = Value> {
+            prop_oneof![
+                "-?1844674407370955161[0-9]",
+                "-?[1-9][0-9]{18,40}",
+                "-?[1-9]0{306,310}[0-2]?",
+                "-?[1-9][0-9]{490,510}",
+                "-?[12](\\.[05])?e(30[789]|400|499|500|9{18,21})",
+            ]
+            .prop_map(|text| serde_json::from_str(&text).unwrap_or(json!(1e308)))
+        }
+
         /// Nested JSON values of every type.
         fn value() -> impl Strategy<Value = Value> {
             let leaf = prop_oneof![
                 Just(Value::Null),
                 any::<bool>().prop_map(Value::Bool),
                 number(),
+                big_number(),
                 string().prop_map(Value::String),
             ];
             leaf.prop_recursive(3, 24, 4, |inner| {
