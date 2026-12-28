@@ -2040,6 +2040,8 @@ pub(crate) mod tests {
     }
 
     /// A file that was not closed cleanly is read without repairing it.
+    // Windows does not let the file be copied while it is open.
+    #[cfg(not(windows))]
     #[tokio::test]
     async fn an_unclean_old_file_is_converted_without_modifying_it() {
         let dir = tempfile::tempdir().unwrap();

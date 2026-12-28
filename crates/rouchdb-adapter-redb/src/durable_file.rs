@@ -214,6 +214,24 @@ pub(crate) fn sync_all(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Refuse a file that another program has open.
+///
+/// redb does it too, but on Windows it waits, without a limit, for a byte
+/// that redb 2 (rouchdb 0.5 and earlier) locks with the rest of the file for
+/// as long as it has it open. This lock is released before redb takes its
+/// own; if another open meets it, redb tries again.
+#[cfg(windows)]
+fn refuse_locked(file: &fs::File) -> Result<()> {
+    match file.try_lock() {
+        Ok(()) => Ok(file.unlock()?),
+        Err(fs::TryLockError::WouldBlock) => Err(RouchError::DatabaseError(
+            DatabaseError::DatabaseAlreadyOpen.to_string(),
+        )),
+        // redb decides what to do without locks.
+        Err(fs::TryLockError::Error(_)) => Ok(()),
+    }
+}
+
 fn open_file(builder: &Builder, path: &Path, create: bool) -> Result<Opened> {
     let mut options = fs::OpenOptions::new();
     options.read(true).write(true);
@@ -221,6 +239,8 @@ fn open_file(builder: &Builder, path: &Path, create: bool) -> Result<Opened> {
         options.create(true).truncate(false);
     }
     let file = db_err!(options.open(path).map_err(DatabaseError::from))?;
+    #[cfg(windows)]
+    refuse_locked(&file)?;
     let file: Box<dyn StorageBackend> = Box::new(db_err!(FileBackend::new(file))?);
     #[cfg(test)]
     let file = recorder::wrap(file, path);
