@@ -28,6 +28,10 @@ pub struct PersistentViewIndex {
 /// Bookkeeping kept next to each index.
 #[derive(Default)]
 struct IndexState {
+    /// `Adapter::id` of the database the index was built from; it changes
+    /// when the database is destroyed. `None` if the adapter failed to
+    /// report one.
+    db_id: Option<String>,
     /// Ids of the live (not deleted) documents the index has seen, design
     /// documents included, to notice documents that vanish without a change
     /// (purge) or appear with sequences the index already passed (database
@@ -83,7 +87,7 @@ impl ViewEngine {
     /// Update a view index by fetching changes since the last known seq.
     ///
     /// The index is rebuilt from scratch when the database no longer
-    /// matches it: its `update_seq` is behind the index or the change the
+    /// matches it: its [`Adapter::id`] is another one, its `update_seq` is behind the index or the change the
     /// index stopped at now belongs to another document (the database was
     /// destroyed and recreated), or its document count disagrees with the
     /// documents the index has seen (documents were purged).
@@ -117,12 +121,24 @@ impl ViewEngine {
             });
         let state = self.states.entry(key).or_default();
 
+        // Read before the changes: if the database is destroyed in between,
+        // the next update sees another id and rebuilds the index.
+        let db_id = adapter.id().await.ok();
+        let same_db = match (&state.db_id, &db_id) {
+            (Some(built_from), Some(now)) => built_from == now,
+            _ => true,
+        };
+        if db_id.is_some() {
+            state.db_id = db_id;
+        }
+
         let info = adapter.info().await?;
         let behind = matches!(
             (&index.last_seq, &info.update_seq),
             (Seq::Num(last), Seq::Num(now)) if last > now
         );
-        if !behind
+        if same_db
+            && !behind
             && index.last_seq != Seq::default()
             && apply_changes(adapter, &map_fn, index, state)
                 .await?

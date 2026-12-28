@@ -36,7 +36,7 @@
 #[doc = include_str!("../../../README.md")]
 struct ReadmeDoctests;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -363,35 +363,93 @@ pub struct Database {
     /// Set for `http()` databases, whose Mango queries and indexes run on
     /// the server.
     remote: Option<Arc<HttpAdapter>>,
-    indexes: Arc<RwLock<HashMap<String, MangoIndex>>>,
+    indexes: Arc<RwLock<MangoIndexes>>,
     plugins: Vec<Arc<dyn Plugin>>,
+}
+
+/// Local Mango indexes, ordered by name and then by design document.
+type MangoIndexes = BTreeMap<IndexKey, MangoIndex>;
+
+/// What identifies a Mango index: as in CouchDB, two design documents can
+/// have an index with the same name.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct IndexKey {
+    name: String,
+    /// Full id (`_design/...`), or `None` if the index was created without
+    /// a design document.
+    ddoc: Option<String>,
+}
+
+impl IndexKey {
+    fn new(ddoc: Option<&str>, name: &str) -> Self {
+        Self {
+            name: name.to_string(),
+            ddoc: ddoc.map(design_doc_id),
+        }
+    }
 }
 
 /// A Mango index kept up to date from the changes feed.
 struct MangoIndex {
+    /// [`Adapter::id`] of the database the index was built from. The local
+    /// adapters renew it in `destroy()`, which can be called through another
+    /// handle: `last_seq` means nothing in the new database.
+    db_id: String,
     built: BuiltIndex,
     /// Sequence of the last change applied to the index.
     last_seq: Seq,
 }
 
-/// Name of an index whose first field the selector constrains (the one
-/// with the smallest name if several are usable).
-fn usable_index(
-    indexes: &HashMap<String, MangoIndex>,
-    selector: &serde_json::Value,
-) -> Option<String> {
-    indexes
-        .iter()
-        .filter(|(_, index)| {
-            index.built.def.fields.first().is_some_and(|first| {
-                first
-                    .try_field_and_direction()
-                    .is_ok_and(|(field, _)| selector.get(field).is_some())
-            })
+impl MangoIndex {
+    /// Whether the selector constrains the first field of the index.
+    fn is_usable(&self, selector: &serde_json::Value) -> bool {
+        self.built.def.fields.first().is_some_and(|first| {
+            first
+                .try_field_and_direction()
+                .is_ok_and(|(field, _)| selector.get(field).is_some())
         })
-        .map(|(name, _)| name)
-        .min()
-        .cloned()
+    }
+
+    /// Whether the index has these fields, in this order and direction
+    /// (`"a"` is `{"a": "asc"}`).
+    fn has_fields(&self, fields: &[SortField]) -> bool {
+        let own = &self.built.def.fields;
+        own.len() == fields.len()
+            && own.iter().zip(fields).all(|(a, b)| {
+                matches!(
+                    (a.try_field_and_direction(), b.try_field_and_direction()),
+                    (Ok(a), Ok(b)) if a == b
+                )
+            })
+    }
+}
+
+/// The first usable index, in name order.
+fn usable_index<'a>(
+    indexes: &'a MangoIndexes,
+    selector: &serde_json::Value,
+) -> Option<(&'a IndexKey, &'a MangoIndex)> {
+    indexes.iter().find(|(_, index)| index.is_usable(selector))
+}
+
+/// The id of a design document given with or without `_design/`.
+fn design_doc_id(name: &str) -> String {
+    if name.starts_with("_design/") {
+        name.to_string()
+    } else {
+        format!("_design/{name}")
+    }
+}
+
+fn index_not_found(name: &str) -> RouchError {
+    RouchError::NotFound(format!("index {name}"))
+}
+
+/// The error of [`Database::delete_index`] for a name used more than once.
+fn ambiguous_index(name: &str) -> RouchError {
+    RouchError::BadRequest(format!(
+        "several design documents have an index named {name}: use delete_index_in"
+    ))
 }
 
 impl Database {
@@ -400,7 +458,7 @@ impl Database {
         Self {
             adapter: Arc::new(MemoryAdapter::new(name)),
             remote: None,
-            indexes: Arc::new(RwLock::new(HashMap::new())),
+            indexes: Arc::default(),
             plugins: Vec::new(),
         }
     }
@@ -447,7 +505,7 @@ impl Database {
         Ok(Self {
             adapter: Arc::new(adapter),
             remote: None,
-            indexes: Arc::new(RwLock::new(HashMap::new())),
+            indexes: Arc::default(),
             plugins: Vec::new(),
         })
     }
@@ -472,7 +530,7 @@ impl Database {
         Self {
             adapter: adapter.clone(),
             remote: Some(adapter),
-            indexes: Arc::new(RwLock::new(HashMap::new())),
+            indexes: Arc::default(),
             plugins: Vec::new(),
         }
     }
@@ -482,7 +540,7 @@ impl Database {
         Self {
             adapter,
             remote: None,
-            indexes: Arc::new(RwLock::new(HashMap::new())),
+            indexes: Arc::default(),
             plugins: Vec::new(),
         }
     }
@@ -834,9 +892,10 @@ impl Database {
             sort_field.try_field_and_direction()?;
         }
 
-        let usable = usable_index(&*self.indexes.read().await, &opts.selector);
+        let usable =
+            usable_index(&*self.indexes.read().await, &opts.selector).map(|(key, _)| key.clone());
         let candidate_ids = match usable {
-            Some(name) => self.index_candidates(&name, &opts.selector).await?,
+            Some(key) => self.index_candidates(&key, &opts.selector).await?,
             None => None,
         };
         let Some(candidate_ids) = candidate_ids else {
@@ -856,20 +915,20 @@ impl Database {
         find_in_docs(all.rows.into_iter().filter_map(|row| row.doc), &opts)
     }
 
-    /// Bring index `name` up to date with the changes feed and return the
-    /// ids of the documents that may match `selector`, or `None` if the index
-    /// no longer exists.
+    /// Bring an index up to date with the changes feed and return the ids of
+    /// the documents that may match `selector`, or `None` if the index no
+    /// longer exists, was redefined, or belongs to a destroyed database.
     ///
     /// Changes are read without holding the lock; the write lock is only
     /// taken to apply them.
     async fn index_candidates(
         &self,
-        name: &str,
+        key: &IndexKey,
         selector: &serde_json::Value,
     ) -> Result<Option<Vec<String>>> {
         loop {
-            let since = match self.indexes.read().await.get(name) {
-                Some(index) => index.last_seq.clone(),
+            let (db_id, since) = match self.indexes.read().await.get(key) {
+                Some(index) => (index.db_id.clone(), index.last_seq.clone()),
                 None => return Ok(None),
             };
             let changes = self
@@ -880,26 +939,67 @@ impl Database {
                     ..Default::default()
                 })
                 .await?;
+            // Ids are not reused: if it is still the same one now, the
+            // changes were read from the database of the index.
+            if self.adapter.id().await? != db_id {
+                self.drop_stale_indexes().await?;
+                return Ok(None);
+            }
 
             if changes.results.is_empty() {
                 let indexes = self.indexes.read().await;
-                return Ok(indexes
-                    .get(name)
-                    .map(|index| index.built.find_matching(selector)));
+                match indexes.get(key) {
+                    Some(index) if index.db_id != db_id => continue,
+                    Some(index) if index.is_usable(selector) => {
+                        return Ok(Some(index.built.find_matching(selector)));
+                    }
+                    _ => return Ok(None),
+                }
             }
 
             let mut indexes = self.indexes.write().await;
-            let Some(index) = indexes.get_mut(name) else {
+            let Some(index) = indexes.get_mut(key) else {
                 return Ok(None);
             };
-            // Another query applied changes meanwhile: catch up from there.
-            if index.last_seq != since {
+            // Another query applied changes meanwhile (catch up from there),
+            // or the index was rebuilt for a new database.
+            if index.db_id != db_id || index.last_seq != since {
                 continue;
             }
             index.built.apply_changes(&changes.results);
             index.last_seq = changes.last_seq;
-            return Ok(Some(index.built.find_matching(selector)));
+            return Ok(index
+                .is_usable(selector)
+                .then(|| index.built.find_matching(selector)));
         }
+    }
+
+    /// Drop the indexes built from a database that has since been destroyed
+    /// (through another handle, or directly on the adapter).
+    async fn drop_stale_indexes(&self) -> Result<()> {
+        // Look at the indexes before reading the id: one that is built for a
+        // new database meanwhile must not be taken for a stale one.
+        let seen: Vec<(IndexKey, String)> = self
+            .indexes
+            .read()
+            .await
+            .iter()
+            .map(|(key, index)| (key.clone(), index.db_id.clone()))
+            .collect();
+        if seen.is_empty() {
+            return Ok(());
+        }
+        let current = self.adapter.id().await?;
+        if seen.iter().all(|(_, db_id)| *db_id == current) {
+            return Ok(());
+        }
+        let mut indexes = self.indexes.write().await;
+        for (key, db_id) in seen {
+            if db_id != current && indexes.get(&key).is_some_and(|i| i.db_id == db_id) {
+                indexes.remove(&key);
+            }
+        }
+        Ok(())
     }
 
     // -----------------------------------------------------------------
@@ -912,6 +1012,14 @@ impl Database {
     /// immediately by scanning all documents; later finds keep it up to date
     /// from the changes feed. On an `http()` database the index is created
     /// on the server (`_index`).
+    ///
+    /// An index is identified by its design document (`ddoc`, with or without
+    /// `_design/`) and its name, so two design documents can have an index
+    /// with the same name. Local indexes without a `ddoc` share one space of
+    /// names. As in CouchDB, the result is `"exists"` if that index already
+    /// has these fields; if it has other fields it is replaced, and the
+    /// result is `"created"`. (An `http()` database compares the definition
+    /// as it was sent, so there `"a"` replaces `{"a": "asc"}`.)
     pub async fn create_index(&self, def: IndexDefinition) -> Result<CreateIndexResponse> {
         for sort_field in &def.fields {
             sort_field.try_field_and_direction()?;
@@ -935,42 +1043,60 @@ impl Database {
             return remote_create_index(remote, name, def).await;
         }
 
-        let exists = || CreateIndexResponse::new("exists", name.clone());
-        if self.indexes.read().await.contains_key(&name) {
-            return Ok(exists());
-        }
-
+        let key = IndexKey::new(def.ddoc.as_deref(), &name);
         let index_def = IndexDefinition {
             name: name.clone(),
             fields: def.fields,
-            ddoc: def.ddoc,
+            ddoc: key.ddoc.clone(),
         };
+        let exists = || CreateIndexResponse::new("exists", name.clone());
 
-        // Build from the changes feed, so the index knows the sequence it is
-        // up to date with.
-        let changes = self
-            .adapter
-            .changes(ChangesOptions {
-                include_docs: true,
-                ..Default::default()
-            })
-            .await?;
-        let mut built = BuiltIndex::new(index_def);
-        built.apply_changes(&changes.results);
+        loop {
+            let db_id = self.adapter.id().await?;
+            let replaced = match self.indexes.read().await.get(&key) {
+                Some(index) if index.db_id == db_id && index.has_fields(&index_def.fields) => {
+                    return Ok(exists());
+                }
+                index => index.map(|index| index.db_id.clone()),
+            };
 
-        let mut indexes = self.indexes.write().await;
-        if indexes.contains_key(&name) {
-            return Ok(exists());
+            // Build from the changes feed, so the index knows the sequence
+            // it is up to date with.
+            let changes = self
+                .adapter
+                .changes(ChangesOptions {
+                    include_docs: true,
+                    ..Default::default()
+                })
+                .await?;
+            // The database was destroyed meanwhile: start over.
+            if self.adapter.id().await? != db_id {
+                continue;
+            }
+            let mut built = BuiltIndex::new(index_def.clone());
+            built.apply_changes(&changes.results);
+
+            let mut indexes = self.indexes.write().await;
+            match indexes.get(&key) {
+                Some(index) if index.db_id == db_id => {
+                    if index.has_fields(&index_def.fields) {
+                        return Ok(exists());
+                    }
+                }
+                // Built meanwhile, maybe for a newer database than ours.
+                Some(index) if replaced.as_ref() != Some(&index.db_id) => continue,
+                _ => {}
+            }
+            indexes.insert(
+                key,
+                MangoIndex {
+                    db_id,
+                    built,
+                    last_seq: changes.last_seq,
+                },
+            );
+            return Ok(CreateIndexResponse::new("created", name));
         }
-        indexes.insert(
-            name.clone(),
-            MangoIndex {
-                built,
-                last_seq: changes.last_seq,
-            },
-        );
-
-        Ok(CreateIndexResponse::new("created", name))
     }
 
     /// Get all indexes defined on this database.
@@ -988,16 +1114,16 @@ impl Database {
             result.sort_by(|a, b| a.name.cmp(&b.name));
             return result;
         }
+        // Without the current id, list what is known.
+        let _ = self.drop_stale_indexes().await;
         let indexes = self.indexes.read().await;
-        let mut result: Vec<IndexInfo> = indexes
+        indexes
             .values()
             .map(|idx| {
                 let def = &idx.built.def;
                 IndexInfo::new(def.name.clone(), def.ddoc.clone(), def.fields.clone())
             })
-            .collect();
-        result.sort_by(|a, b| a.name.cmp(&b.name));
-        result
+            .collect()
     }
 
     /// Explain how a query would be executed without running it.
@@ -1009,12 +1135,9 @@ impl Database {
         {
             return explained;
         }
-        let usable = {
-            let indexes = self.indexes.read().await;
-            usable_index(&indexes, &opts.selector)
-                .and_then(|name| indexes.get(&name))
-                .map(|index| index.built.def.clone())
-        };
+        let _ = self.drop_stale_indexes().await;
+        let usable = usable_index(&*self.indexes.read().await, &opts.selector)
+            .map(|(_, index)| index.built.def.clone());
 
         let dbname = self.info().await.map(|i| i.db_name).unwrap_or_default();
 
@@ -1036,15 +1159,53 @@ impl Database {
     }
 
     /// Delete an index by name.
+    ///
+    /// `NotFound` if there is none. If several design documents have an index
+    /// with this name nothing is deleted and the error is `BadRequest`: use
+    /// [`delete_index_in`](Self::delete_index_in).
     pub async fn delete_index(&self, name: &str) -> Result<()> {
         if let Some(ref remote) = self.remote {
-            return remote_delete_index(remote, name).await;
+            let mut ddocs = remote_indexes(remote)
+                .await?
+                .into_iter()
+                .filter(|(_, info)| info.name == name)
+                .map(|(ddoc, _)| ddoc);
+            return match (ddocs.next(), ddocs.next()) {
+                (None, _) => Err(index_not_found(name)),
+                (Some(ddoc), None) => remote_delete_index(remote, &ddoc, name).await,
+                (Some(_), Some(_)) => Err(ambiguous_index(name)),
+            };
         }
+        self.drop_stale_indexes().await?;
         let mut indexes = self.indexes.write().await;
-        indexes
-            .remove(name)
-            .ok_or_else(|| RouchError::NotFound(format!("index {}", name)))?;
+        let mut keys = indexes.keys().filter(|key| key.name == name);
+        let key = match (keys.next(), keys.next()) {
+            (None, _) => return Err(index_not_found(name)),
+            (Some(key), None) => key.clone(),
+            (Some(_), Some(_)) => return Err(ambiguous_index(name)),
+        };
+        indexes.remove(&key);
         Ok(())
+    }
+
+    /// Delete the index `name` of one design document (with or without
+    /// `_design/`), or, with `None`, the one created without a design
+    /// document. `NotFound` if it does not exist; on an `http()` database
+    /// every index has a design document.
+    pub async fn delete_index_in(&self, ddoc: Option<&str>, name: &str) -> Result<()> {
+        if let Some(ref remote) = self.remote {
+            return match ddoc {
+                Some(ddoc) => remote_delete_index(remote, ddoc, name).await,
+                None => Err(index_not_found(name)),
+            };
+        }
+        self.drop_stale_indexes().await?;
+        self.indexes
+            .write()
+            .await
+            .remove(&IndexKey::new(ddoc, name))
+            .map(|_| ())
+            .ok_or_else(|| index_not_found(name))
     }
 
     // -----------------------------------------------------------------
@@ -1070,22 +1231,14 @@ impl Database {
     ///
     /// Accepts either `"myapp"` or `"_design/myapp"`.
     pub async fn get_design(&self, name: &str) -> Result<DesignDocument> {
-        let id = if name.starts_with("_design/") {
-            name.to_string()
-        } else {
-            format!("_design/{}", name)
-        };
+        let id = design_doc_id(name);
         let doc = self.adapter.get(&id, GetOptions::default()).await?;
         DesignDocument::from_json(doc.to_json())
     }
 
     /// Delete a design document.
     pub async fn delete_design(&self, name: &str, rev: &str) -> Result<DocResult> {
-        let id = if name.starts_with("_design/") {
-            name.to_string()
-        } else {
-            format!("_design/{}", name)
-        };
+        let id = design_doc_id(name);
         self.remove(&id, rev).await
     }
 
@@ -1555,14 +1708,8 @@ async fn remote_indexes(remote: &HttpAdapter) -> Result<Vec<(String, IndexInfo)>
     Ok(result)
 }
 
-async fn remote_delete_index(remote: &HttpAdapter, name: &str) -> Result<()> {
-    let ddoc = remote_indexes(remote)
-        .await?
-        .into_iter()
-        .find(|(_, info)| info.name == name)
-        .map(|(ddoc, _)| ddoc)
-        .ok_or_else(|| RouchError::NotFound(format!("index {}", name)))?;
-    let ddoc = ddoc.strip_prefix("_design/").unwrap_or(&ddoc);
+async fn remote_delete_index(remote: &HttpAdapter, ddoc: &str, name: &str) -> Result<()> {
+    let ddoc = ddoc.strip_prefix("_design/").unwrap_or(ddoc);
     let path = format!(
         "_index/{}/json/{}",
         encode_path_segment(ddoc),
@@ -2224,16 +2371,48 @@ mod tests {
         assert_eq!(cities, vec!["Amsterdam", "Madrid", "Zurich"]);
     }
 
-    /// Adapter wrapper that counts full `all_docs` scans.
+    type Hook = std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
+
+    /// Adapter wrapper that counts full `all_docs` scans, and can run
+    /// something between two calls of an operation.
     struct CountingAdapter {
         inner: MemoryAdapter,
         full_scans: std::sync::atomic::AtomicUsize,
+        /// Run once, when the named method has read its result and before it
+        /// returns it.
+        hook: std::sync::Mutex<Option<(&'static str, Hook)>>,
+    }
+
+    impl CountingAdapter {
+        fn new() -> Arc<Self> {
+            Arc::new(CountingAdapter {
+                inner: MemoryAdapter::new("test"),
+                full_scans: Default::default(),
+                hook: Default::default(),
+            })
+        }
+
+        fn set_hook(&self, method: &'static str, hook: impl Future<Output = ()> + Send + 'static) {
+            *self.hook.lock().unwrap() = Some((method, Box::pin(hook)));
+        }
+
+        async fn run_hook(&self, method: &str) {
+            let hook = self.hook.lock().unwrap().take_if(|(m, _)| *m == method);
+            if let Some((_, hook)) = hook {
+                hook.await;
+            }
+        }
     }
 
     #[async_trait::async_trait]
     impl Adapter for CountingAdapter {
         async fn info(&self) -> Result<DbInfo> {
             self.inner.info().await
+        }
+        async fn id(&self) -> Result<String> {
+            let id = self.inner.id().await;
+            self.run_hook("id").await;
+            id
         }
         async fn get(&self, id: &str, opts: GetOptions) -> Result<Document> {
             self.inner.get(id, opts).await
@@ -2253,7 +2432,9 @@ mod tests {
             self.inner.all_docs(opts).await
         }
         async fn changes(&self, opts: ChangesOptions) -> Result<ChangesResponse> {
-            self.inner.changes(opts).await
+            let changes = self.inner.changes(opts).await;
+            self.run_hook("changes").await;
+            changes
         }
         async fn revs_diff(&self, revs: HashMap<String, Vec<String>>) -> Result<RevsDiffResponse> {
             self.inner.revs_diff(revs).await
@@ -2310,10 +2491,7 @@ mod tests {
     async fn indexed_find_updates_index_incrementally() {
         // F47: an indexed find must not rebuild the index (a full scan of
         // every document) on each query, and must still see every write.
-        let adapter = Arc::new(CountingAdapter {
-            inner: MemoryAdapter::new("test"),
-            full_scans: std::sync::atomic::AtomicUsize::new(0),
-        });
+        let adapter = CountingAdapter::new();
         let db = Database::from_adapter(adapter.clone());
         for i in 0..20 {
             db.put(&format!("d{i:02}"), serde_json::json!({"age": i}))
@@ -2373,6 +2551,85 @@ mod tests {
             before,
             "indexed finds must not rescan every document"
         );
+    }
+
+    fn index_by_n() -> IndexDefinition {
+        IndexDefinition {
+            name: "by-n".into(),
+            fields: vec![SortField::Simple("n".into())],
+            ddoc: None,
+        }
+    }
+
+    async fn ids_with_n(db: &Database) -> Vec<String> {
+        let opts = FindOptions {
+            selector: serde_json::json!({"n": 1}),
+            ..Default::default()
+        };
+        let docs = db.find(opts).await.unwrap().docs;
+        docs.iter()
+            .map(|d| d["_id"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    /// Issue 40: a database destroyed while an index is built from it.
+    #[tokio::test]
+    async fn create_index_starts_over_when_the_database_is_destroyed() {
+        let n = || serde_json::json!({"n": 1});
+        let adapter = CountingAdapter::new();
+        let db = Database::from_adapter(adapter.clone());
+        db.put("old", n()).await.unwrap();
+
+        let other = Database::from_adapter(adapter.clone());
+        adapter.set_hook("changes", async move {
+            other.destroy().await.unwrap();
+            other.put("new", n()).await.unwrap();
+        });
+        let created = db.create_index(index_by_n()).await.unwrap();
+        assert_eq!(created.result, "created");
+        assert_eq!(db.get_indexes().await.len(), 1);
+        let scans = || adapter.full_scans.load(std::sync::atomic::Ordering::SeqCst);
+        let before = scans();
+        assert_eq!(ids_with_n(&db).await, ["new"]);
+        assert_eq!(scans(), before, "the index is used");
+    }
+
+    /// Issue 40: a database destroyed, and its index rebuilt, while a find
+    /// brings the index up to date. The rebuilt index has the sequence of
+    /// the old one, but the changes of the old database are not for it.
+    #[tokio::test]
+    async fn find_does_not_mix_changes_of_a_destroyed_database() {
+        let n = || serde_json::json!({"n": 1});
+        // After the changes are read, and after the id is checked too.
+        for method in ["changes", "id"] {
+            for pending_change in [true, false] {
+                let adapter = CountingAdapter::new();
+                let db = Arc::new(Database::from_adapter(adapter.clone()));
+                db.put("old1", n()).await.unwrap();
+                db.create_index(index_by_n()).await.unwrap();
+                if pending_change {
+                    db.put("old2", n()).await.unwrap();
+                }
+
+                let other = db.clone();
+                adapter.set_hook(method, async move {
+                    other.adapter().destroy().await.unwrap();
+                    other.put("new1", n()).await.unwrap();
+                    let created = other.create_index(index_by_n()).await.unwrap();
+                    assert_eq!(created.result, "created");
+                });
+                let context = format!("{method}, {pending_change}");
+                assert_eq!(ids_with_n(&db).await, ["new1"], "{context}");
+                let key = IndexKey::new(None, "by-n");
+                let entries: Vec<String> = db.indexes.read().await[&key]
+                    .built
+                    .entries
+                    .iter()
+                    .map(|(_, id)| id.clone())
+                    .collect();
+                assert_eq!(entries, ["new1"], "{context}");
+            }
+        }
     }
 
     #[tokio::test]

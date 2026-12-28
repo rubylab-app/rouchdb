@@ -84,6 +84,10 @@ pub trait Adapter: Send + Sync {
     /// whole changes feed every time and reports a warning
     /// (`ReplicationResult::warnings` in `rouchdb-replication`).
     ///
+    /// The Mango indexes of a `rouchdb::Database`, and `rouchdb-views`, rely
+    /// on the id changing in `destroy` too: an index built from a database
+    /// that was destroyed through another handle is recognized by it.
+    ///
     /// Defaults to the database name, which meets neither requirement:
     /// override it.
     async fn id(&self) -> Result<String> {

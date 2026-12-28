@@ -137,9 +137,10 @@ for doc in &result.docs {
 
 | Method | Signature | Return Type | Description |
 |--------|-----------|-------------|-------------|
-| `create_index` | `async fn create_index(&self, def: IndexDefinition)` | `Result<CreateIndexResponse>` | Create a Mango index for faster queries. The index is built immediately by scanning all documents. Returns `"created"` or `"exists"`. |
+| `create_index` | `async fn create_index(&self, def: IndexDefinition)` | `Result<CreateIndexResponse>` | Create a Mango index for faster queries. The index is built immediately by scanning all documents. Returns `"created"` or `"exists"`; see [Index identity](#index-identity). |
 | `get_indexes` | `async fn get_indexes(&self)` | `Vec<IndexInfo>` | List all indexes defined on this database. |
-| `delete_index` | `async fn delete_index(&self, name: &str)` | `Result<()>` | Delete an index by name. Returns `NotFound` if the index does not exist. |
+| `delete_index` | `async fn delete_index(&self, name: &str)` | `Result<()>` | Delete an index by name. Returns `NotFound` if the index does not exist, and `BadRequest` (deleting nothing) if several design documents have an index with this name. |
+| `delete_index_in` | `async fn delete_index_in(&self, ddoc: Option<&str>, name: &str)` | `Result<()>` | Delete the index of one design document (with or without `_design/`), or, with `None`, the one created without a design document. Returns `NotFound` if it does not exist. |
 
 ### Example
 
@@ -166,6 +167,22 @@ let indexes = db.get_indexes().await;
 // Delete an index
 db.delete_index("idx-age").await?;
 ```
+
+### Index identity
+
+As in CouchDB, an index is identified by its design document (`ddoc`) and its
+name: `by-x` of `dd1` and `by-x` of `dd2` are two indexes. `dd1` and
+`_design/dd1` are the same design document, and `get_indexes` and `explain`
+report the full id. Local indexes created without a `ddoc` share one space of
+names.
+
+Creating an index that already exists with the same fields returns
+`"exists"`. With other fields (or another order or direction) it replaces the
+old one and returns `"created"`.
+
+The indexes of a local database are kept in memory by each `Database` and
+belong to the data they were built from: when the database is destroyed, also
+through another handle, they are gone and must be created again.
 
 ---
 
