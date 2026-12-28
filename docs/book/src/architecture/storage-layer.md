@@ -10,7 +10,8 @@ are upgraded, and the transactional guarantees.
 
 - **Pure Rust, no C dependencies.** Eliminates build complexity and
   cross-compilation issues.
-- **ACID transactions.** Crash-safe reads and writes out of the box.
+- **ACID transactions.** A commit is applied completely or not at all (see
+  [Power Loss](#power-loss) for what rouchdb adds).
 - **Typed tables.** `redb::TableDefinition` encodes key and value types, and
   redb checks them every time a table is opened (the format guard below
   relies on this).
@@ -239,6 +240,31 @@ at it in a read transaction:
 | an unguarded `"metadata"` with `schema` 1 or 2 (unreleased 0.5 builds) | upgrades it automatically, after a verified backup to `<file>.rouchdb-0.5-pre.bak` (unless the policy is `InPlaceNoBackup`) |
 | other tables only | refuses the file ("not a rouchdb database") |
 | a `"metadata"` table of another type | refuses the file, naming that type |
+
+An empty file is treated as a new one. Any other file that is not a redb
+database is refused and left as it is.
+
+### Power Loss
+
+redb 2.x has two moments in which losing power (killing the process is not
+enough) leaves a file that cannot be opened again, although no committed data
+is lost. rouchdb opens every file through a small storage backend
+(`durable_file.rs`) that closes both:
+
+- **While the file grows.** redb extends the file and writes a header that
+  describes the larger layout with a single sync, and a disk may keep only the
+  header. The backend syncs the new length first. This costs one more sync each
+  time the file grows, not on each commit.
+- **While the file is created.** redb writes its magic number last; before
+  that, the file is neither empty nor a database. The backend keeps the marker
+  `rouchdb\x1a\n` in that place meanwhile, so `open` recognizes an unfinished
+  file and creates it again. `upgrade` and `inspect_upgrade` refuse it.
+
+After creating a file, its directory is synced too where the system allows it.
+A finished file is the same as one written by redb alone. All of this relies on
+the disk honouring flush requests.
+
+Files stranded by rouchdb 0.5.1 or earlier are not repaired.
 
 ## Upgrading Files Written by rouchdb ≤ 0.4
 

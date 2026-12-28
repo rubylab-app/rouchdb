@@ -35,6 +35,7 @@ macro_rules! db_err {
 }
 
 // After `db_err!`, which it uses.
+mod durable_file;
 mod upgrade;
 pub use upgrade::{
     DiscardedRevision, OpenOptions, REPORT_SAMPLE, StoredFormat, UpgradePolicy, UpgradeReport,

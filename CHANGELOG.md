@@ -12,6 +12,15 @@ This project follows [Semantic Versioning](https://semver.org/). Since we are pr
 
 - **`rouchdb-cli` is published on crates.io**: `cargo install rouchdb-cli` installs the `rouchdb` command-line tool (including `rouchdb migrate`) without cloning the repository. It has its own crate README and follows the workspace version. `rouchdb-server`, `rouchdb-bench` and `rouchdb-compat-tests` stay unpublished.
 
+### Fixed
+
+- **A power cut no longer leaves a redb file that cannot be opened** ([#39](https://github.com/rubylab-app/rouchdb/issues/39)). If power was lost while the file was growing, every later `RedbAdapter::open` could panic inside redb; if it was lost while the file was being created, `open` failed with `invalid data` until the file was deleted. No committed data was lost in either case. The new length is now synced before anything that depends on it (one more sync each time the file grows, not on each commit), and an interrupted creation is recognized and started again on the next `open`. The file format does not change. Files already stranded by an earlier version are not repaired.
+- Opening a file that is not a redb database, or upgrading one that is empty, returns an error that names the file and says so, instead of `I/O error: invalid data`.
+
+### Acknowledgements
+
+- Thanks to @quickly-ltd, whose work on their fork helped identify several of these issues and informed some of the fixes.
+
 ## [0.5.1] - 2026-09-30
 
 Patch release. The only library change is in `rouchdb-adapter-http`: it retries the transient 500s CouchDB 3.5.1 answers right after a database is deleted (see Fixed); there are no API changes. The rest affects `rouchdb-server`, which is not published on crates.io and is installed from the repository: it is hardened (see Security, **two breaking changes to how the server starts and which `Host` headers it answers**) and no longer runs out of stack on deeply nested documents.
