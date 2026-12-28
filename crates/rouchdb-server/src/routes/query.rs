@@ -70,7 +70,7 @@ pub async fn find(
 
     // A bookmark resumes after the results already returned; `skip` applies
     // on top of it, as in CouchDB.
-    let skip = offset.unwrap_or(0) + opts.skip.unwrap_or(0);
+    let skip = offset.unwrap_or(0).saturating_add(opts.skip.unwrap_or(0));
     opts.skip = Some(skip);
     opts.limit = Some(opts.limit.unwrap_or(DEFAULT_FIND_LIMIT));
 
@@ -78,7 +78,7 @@ pub async fn find(
     let bookmark = if response.docs.is_empty() && offset.is_none() {
         "nil".to_string()
     } else {
-        encode_bookmark(skip + response.docs.len() as u64)
+        encode_bookmark(skip.saturating_add(response.docs.len() as u64))
     };
     Ok(Json(serde_json::json!({
         "docs": response.docs,

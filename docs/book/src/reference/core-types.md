@@ -154,6 +154,7 @@ pub struct DbInfo {
     pub doc_count: u64,
     pub doc_del_count: u64,
     pub update_seq: Seq,
+    pub purge_seq: Option<Seq>,
 }
 ```
 
@@ -163,8 +164,9 @@ pub struct DbInfo {
 | `doc_count` | `u64` | Number of non-deleted documents. |
 | `doc_del_count` | `u64` | Number of deleted documents. |
 | `update_seq` | `Seq` | The current update sequence number. Increments with every write. |
+| `purge_seq` | `Option<Seq>` | The purge sequence, or `None` if the adapter does not report one. It is opaque: compare it for equality to notice a purge, but do not count purges with it. The memory and redb adapters change it only on a purge; on a CouchDB cluster it can also change because another replica answered. |
 
-Custom adapters build it with `DbInfo::new(db_name, doc_count, doc_del_count, update_seq)`.
+Custom adapters build it with `DbInfo::new(db_name, doc_count, doc_del_count, update_seq)`, plus `.with_purge_seq(seq)` if they track purges.
 
 ---
 

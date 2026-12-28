@@ -313,7 +313,8 @@ pub struct MyAdapter { /* ... */ }
 #[async_trait]
 impl Adapter for MyAdapter {
     async fn info(&self) -> Result<DbInfo> {
-        // db_name, doc_count, doc_del_count, update_seq
+        // db_name, doc_count, doc_del_count, update_seq; add
+        // `.with_purge_seq(seq)` (opaque) if the adapter tracks purges
         Ok(DbInfo::new("mydb", 0, 0, 0))
     }
 

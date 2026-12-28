@@ -953,6 +953,13 @@ pub struct DbInfo {
     #[serde(default)]
     pub doc_del_count: u64,
     pub update_seq: Seq,
+    /// Purge sequence, or `None` if the adapter does not report one.
+    ///
+    /// Opaque: do not use it to count purges. The local adapters change it
+    /// only on a purge. On a CouchDB cluster it can also change because
+    /// another replica answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purge_seq: Option<Seq>,
 }
 
 impl DbInfo {
@@ -969,7 +976,14 @@ impl DbInfo {
             doc_count,
             doc_del_count,
             update_seq: update_seq.into(),
+            purge_seq: None,
         }
+    }
+
+    /// The same information with the purge sequence ([`DbInfo::purge_seq`]).
+    pub fn with_purge_seq(mut self, purge_seq: impl Into<Seq>) -> Self {
+        self.purge_seq = Some(purge_seq.into());
+        self
     }
 }
 

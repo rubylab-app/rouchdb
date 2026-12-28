@@ -932,6 +932,57 @@ async fn couchdb_differential() {
             headers_present: &["location"],
             ..probe(Method::PUT, "/_local/l1", Some(json!({})))
         },
+        // Deleting with PUT answers 200 (documents and local documents).
+        Probe {
+            headers_present: &["location", "etag"],
+            ..probe(
+                Method::PUT,
+                "/gone",
+                Some(json!({"_deleted": true, "by": "alice"})),
+            )
+        },
+        probe(Method::PUT, "/gone", Some(json!({"_deleted": true}))),
+        Probe {
+            headers: vec![("accept", "application/json")],
+            ..probe(Method::GET, "/gone?open_revs=all", None)
+        },
+        probe(Method::PUT, "/a1", Some(json!({"_deleted": true}))),
+        // Not compared: the deletion of a missing document with a revision.
+        // CouchDB 3.5.1 usually answers 409, as we always do, but sometimes
+        // accepts the same request.
+        probe(
+            Method::PUT,
+            "/_design/gone",
+            Some(json!({"_deleted": true})),
+        ),
+        Probe {
+            headers_present: &["location"],
+            ..probe(
+                Method::PUT,
+                "/_local/l1",
+                Some(json!({"_rev": "0-1", "_deleted": true})),
+            )
+        },
+        probe(Method::GET, "/_local/l1", None),
+        probe(
+            Method::PUT,
+            "/_local/l1?rev=1-abc",
+            Some(json!({"_deleted": true})),
+        ),
+        probe(Method::DELETE, "/_local/l1", None),
+        probe(
+            Method::PUT,
+            "/_local/l1?rev=x",
+            Some(json!({"_deleted": true})),
+        ),
+        probe(Method::PUT, "/_local/l1", Some(json!({"_foo": 1}))),
+        probe(Method::PUT, "/_local/l1", Some(json!({"_deleted": 1}))),
+        probe(Method::PUT, "/_local/l1", Some(json!({"_rev": 1}))),
+        probe(
+            Method::PUT,
+            "/_local/l1?rev=0-1",
+            Some(json!({"_rev": "0-2"})),
+        ),
         // Empty path segments are ignored; `%2F` is not a separator.
         probe(Method::GET, "/a1/", None),
         probe(Method::GET, "//a1", None),

@@ -242,27 +242,15 @@ pub async fn put_doc(
     let body_rev = body.get("_rev").and_then(|v| v.as_str()).map(String::from);
     let rev = resolve_rev(query.rev, body_rev, &headers)?;
 
-    let result = if is_deleted {
-        let rev_str = rev.ok_or_else(|| {
-            AppError(rouchdb_core::error::RouchError::BadRequest(
-                "Missing _rev for delete".to_string(),
-            ))
-        })?;
-        state.db.remove(&docid, &rev_str).await
-    } else if let Some(rev_str) = rev {
-        // Strip _id and _rev from body data
-        if let Some(obj) = body.as_object_mut() {
-            obj.remove("_id");
-            obj.remove("_rev");
-        }
-        state.db.update(&docid, &rev_str, body).await
-    } else {
-        // Strip _id from body data
-        if let Some(obj) = body.as_object_mut() {
-            obj.remove("_id");
-            obj.remove("_rev");
-        }
-        state.db.put(&docid, body).await
+    // Strip _id and _rev from the body data. A deletion keeps the rest of
+    // its body in the tombstone, as in CouchDB (only DELETE empties it).
+    if let Some(obj) = body.as_object_mut() {
+        obj.remove("_id");
+        obj.remove("_rev");
+    }
+    let result = match rev {
+        Some(rev) => state.db.update(&docid, &rev, body).await,
+        None => state.db.put(&docid, body).await,
     };
     let result = match result {
         // Only an edit of a given revision can miss its document: editing a
@@ -285,7 +273,7 @@ pub async fn put_doc(
 
     let etag = result.rev.as_deref().and_then(etag_header);
     let mut resp = (
-        StatusCode::CREATED,
+        super::put_status(is_deleted),
         Json(serde_json::json!({
             "ok": result.ok,
             "id": result.id,

@@ -31,6 +31,25 @@ pub fn app_with(db: Arc<Database>, config: &ServerConfig) -> Router {
     build_router(db, config)
 }
 
+/// The name of an adapter, a database on it, and a router over that database.
+pub type LocalApp = (&'static str, Arc<Database>, Router);
+
+/// Routers over a fresh database of each local adapter, with its name. Keep
+/// the directory: it holds the redb file.
+pub fn local_apps() -> (tempfile::TempDir, Vec<LocalApp>) {
+    let dir = tempfile::tempdir().unwrap();
+    let redb = Database::open(dir.path().join("db.redb"), DB).unwrap();
+    let apps = [("memory", Database::memory(DB)), ("redb", redb)]
+        .into_iter()
+        .map(|(name, db)| {
+            let db = Arc::new(db);
+            let app = app_with(db.clone(), &config());
+            (name, db, app)
+        })
+        .collect();
+    (dir, apps)
+}
+
 /// A captured response.
 pub struct Resp {
     pub status: StatusCode,
