@@ -4,7 +4,7 @@ mod common;
 mod snapshot;
 
 use common::fresh_remote_db;
-use rouchdb::{ChangesOptions, Database, ReplicationEvent, ReplicationFilter, ReplicationOptions};
+use rouchdb::{Database, ReplicationEvent, ReplicationFilter, ReplicationOptions};
 use snapshot::assert_same_state;
 
 // =========================================================================
@@ -384,18 +384,10 @@ async fn replicate_delete_and_recreate() {
 
     assert!(remote.get("doc1").await.is_err());
 
-    // Find the tombstone rev via changes and update to "un-delete"
-    let changes = local.changes(ChangesOptions::default()).await.unwrap();
-    let doc1_change = changes.results.iter().find(|r| r.id == "doc1").unwrap();
-    let tombstone_rev = &doc1_change.changes[0].rev;
-
+    // A deleted document is restored by writing it without a revision.
     assert!(
         local
-            .update(
-                "doc1",
-                tombstone_rev,
-                serde_json::json!({"v": "resurrected"}),
-            )
+            .put("doc1", serde_json::json!({"v": "resurrected"}))
             .await
             .unwrap()
             .ok

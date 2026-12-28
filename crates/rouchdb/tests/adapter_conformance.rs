@@ -949,7 +949,115 @@ async fn recreate_after_delete(mut fx: Fx) {
     assert_eq!((info.doc_count, info.doc_del_count), (1, 0));
 }
 
+/// Issue 45: like CouchDB, an edit or a deletion that names a revision of a
+/// deleted document is a conflict and writes nothing.
+async fn edits_of_a_deleted_document_conflict(fx: Fx) {
+    let db = fx.db();
+    let r1 = write(db, serde_json::json!({"_id": "d", "v": 1})).await;
+    let tomb = db.remove("d", &r1).await.unwrap().rev.unwrap();
+    let before = db.info().await.unwrap().update_seq;
+    for rev in [&r1, &tomb] {
+        for body in [
+            serde_json::json!({"_id": "d", "_rev": rev, "v": 2}),
+            serde_json::json!({"_id": "d", "_rev": rev, "_deleted": true}),
+        ] {
+            let res = db
+                .bulk_docs(vec![doc(body)], BulkDocsOptions::new())
+                .await
+                .unwrap();
+            assert_eq!(res[0].error.as_deref(), Some("conflict"), "{rev}");
+        }
+        assert!(matches!(
+            db.update("d", rev, serde_json::json!({})).await,
+            Err(RouchError::Conflict)
+        ));
+        assert!(matches!(
+            db.put_attachment("d", "a.txt", rev, b"x".to_vec(), "text/plain")
+                .await,
+            Err(RouchError::Conflict)
+        ));
+    }
+    assert_eq!(db.info().await.unwrap().update_seq, before);
+
+    // Replicated writes on top of the tombstone are taken as they are.
+    let tomb_hash = tomb.split('-').nth(1).unwrap();
+    let r1_hash = r1.split('-').nth(1).unwrap();
+    let res = write_replicated(
+        db,
+        serde_json::json!({
+            "_id": "d", "_rev": format!("3-{}", hash32('c')), "v": 3,
+            "_revisions": {"start": 3, "ids": [hash32('c'), tomb_hash, r1_hash]},
+        }),
+    )
+    .await;
+    assert!(res.ok, "{res:?}");
+    let live = db.get("d").await.unwrap();
+    assert_eq!(live.data["v"], 3);
+
+    // Without a revision it is restored, on top of the tombstone.
+    db.remove("d", &live.rev.unwrap().to_string())
+        .await
+        .unwrap();
+    let back = db.put("d", serde_json::json!({"v": 5})).await.unwrap();
+    assert_eq!(generation(&back.rev.unwrap()), 5);
+}
+
+/// Issue 43: a revision at generation `u64::MAX` is stored and read, but it
+/// cannot have a successor; only that document of a batch fails.
+async fn last_generation_is_an_error_not_a_panic(fx: Fx) {
+    let db = fx.db();
+    let max = format!("{}-{}", u64::MAX, hash32('a'));
+    let stored = write_replicated(db, serde_json::json!({"_id": "d", "_rev": max, "v": 1})).await;
+    assert!(stored.ok, "{stored:?}");
+    write(db, serde_json::json!({"_id": "n"})).await;
+    let got = db.get("d").await.unwrap();
+    assert_eq!(got.rev.unwrap().to_string(), max);
+
+    let res = db
+        .bulk_docs(
+            vec![
+                doc(serde_json::json!({"_id": "first"})),
+                doc(serde_json::json!({"_id": "d", "_rev": max, "v": 2})),
+                doc(serde_json::json!({"_id": "d", "_rev": max, "_deleted": true})),
+                doc(serde_json::json!({"_id": "n", "_rev": max})),
+                doc(serde_json::json!({"_id": "missing", "_rev": max})),
+                doc(serde_json::json!({"_id": "last"})),
+            ],
+            BulkDocsOptions::new(),
+        )
+        .await
+        .unwrap();
+    let errors: Vec<_> = res.iter().map(|r| r.error.as_deref()).collect();
+    assert_eq!(
+        errors,
+        [
+            None,
+            Some("bad_request"),
+            Some("bad_request"),
+            Some("conflict"),
+            Some("conflict"),
+            None
+        ]
+    );
+    assert!(db.get("first").await.is_ok() && db.get("last").await.is_ok());
+    let err = db
+        .put_attachment("d", "a.txt", &max, b"x".to_vec(), "text/plain")
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("generation limit"), "{err}");
+
+    // A copy made by replication is readable too, and purge removes it.
+    let copy = fx.sibling("copy");
+    assert!(db.replicate_to(&copy).await.unwrap().ok);
+    assert_eq!(copy.get("d").await.unwrap().data["v"], 1);
+    let purged = copy.purge("d", vec![max.clone()]).await.unwrap();
+    assert_eq!(purged.purged["d"], [max]);
+    assert!(copy.get("d").await.is_err());
+}
+
 conformance!(conflicts:
+    edits_of_a_deleted_document_conflict,
+    last_generation_is_an_error_not_a_panic,
     remove_losing_leaf,
     update_losing_leaf,
     update_non_leaf_conflicts,

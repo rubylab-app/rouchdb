@@ -343,7 +343,7 @@ pub fn remove_leaves(tree: &RevTree, revs: &[String]) -> (RevTree, Vec<String>) 
 
     let mut result: RevTree = Vec::new();
     for (pos, ids) in root_to_leaf(tree) {
-        let leaf = format!("{}-{}", pos + ids.len() as u64 - 1, ids[ids.len() - 1].0);
+        let leaf = format!("{}-{}", pos + (ids.len() as u64 - 1), ids[ids.len() - 1].0);
         if removed.contains(&leaf) {
             continue;
         }

@@ -11,7 +11,10 @@
 ///
 /// - an edit must extend a leaf (not necessarily the winner), so a losing
 ///   conflict branch can be updated or deleted;
-/// - re-creating a deleted document extends its tombstone;
+/// - re-creating a deleted document (a live body without a revision) extends
+///   its tombstone; an edit or a deletion that names a revision of a fully
+///   deleted document is a conflict, as in CouchDB (PouchDB accepts it when
+///   it names the tombstone);
 /// - an edit naming a revision of a document that does not exist is a
 ///   conflict;
 /// - tombstones carry no attachments; an explicit attachment set is
@@ -133,11 +136,31 @@ pub fn plan_new_edit(
         // CouchDB (PUT and `_bulk_docs`) and PouchDB: a revision of a
         // document that does not exist is a conflict, not "missing".
         (None, Some(_)) => return Err(conflict(&id)),
+        // CouchDB: a deleted document can only be re-created, without a
+        // revision. A live leaf always wins, so `is_deleted` means that
+        // every leaf is deleted.
+        (Some(tree), Some(_)) if is_deleted(tree) => return Err(conflict(&id)),
         (Some(tree), None) if parent.is_none() && !tree.is_empty() => return Err(conflict(&id)),
         _ => {}
     }
 
-    let new_pos = parent.as_ref().map(|r| r.pos + 1).unwrap_or(1);
+    let new_pos = match &parent {
+        None => 1,
+        Some(p) => match p.pos.checked_add(1) {
+            Some(pos) => pos,
+            // A stored revision that cannot have a successor (CouchDB has no
+            // such limit: its generations are arbitrary-size integers).
+            None if existing.is_some_and(|t| rev_exists(t, p.pos, &p.hash)) => {
+                return Err(error_result(
+                    &id,
+                    "bad_request",
+                    "Revision generation limit reached",
+                ));
+            }
+            // An unknown revision is a conflict, whatever its generation.
+            None => return Err(conflict(&id)),
+        },
+    };
 
     // Resolve the final attachment set before hashing, so the revision id
     // covers the attachments.
@@ -755,6 +778,118 @@ mod tests {
         assert_eq!(w3.rev.pos, 3);
         assert!(!w3.doc_deleted);
         assert_eq!(winning_rev(&w3.tree).unwrap(), w3.rev);
+    }
+
+    fn deleted(mut d: Document) -> Document {
+        d.deleted = true;
+        d
+    }
+
+    /// Issue 45: a fully deleted document is only re-created without a
+    /// revision.
+    #[test]
+    fn edits_that_name_a_revision_of_a_deleted_document_conflict() {
+        let w1 = write(None, doc("d", None, serde_json::json!({"v": 1})));
+        let r1 = w1.rev.to_string();
+        let w2 = write(
+            Some(&w1.tree),
+            deleted(doc("d", Some(&r1), serde_json::json!({}))),
+        );
+        for rev in [&r1, &w2.rev.to_string()] {
+            for d in [
+                doc("d", Some(rev), serde_json::json!({"v": 2})),
+                deleted(doc("d", Some(rev), serde_json::json!({}))),
+            ] {
+                let err = plan_new_edit(Some(&w2.tree), d, None, true, 1000).unwrap_err();
+                assert_eq!(err.error.as_deref(), Some("conflict"), "{rev}");
+            }
+        }
+        // Deleting it again without a revision is a conflict too.
+        let again = deleted(doc("d", None, serde_json::json!({})));
+        let err = plan_new_edit(Some(&w2.tree), again, None, true, 1000).unwrap_err();
+        assert_eq!(err.error.as_deref(), Some("conflict"));
+    }
+
+    #[test]
+    fn a_deleted_leaf_can_be_extended_while_another_leaf_is_live() {
+        let (tree, _, loser) = conflicted();
+        let del = write(
+            Some(&tree),
+            deleted(doc("d", Some(&loser), serde_json::json!({}))),
+        );
+        assert!(!del.doc_deleted);
+        let back = write(
+            Some(&del.tree),
+            doc(
+                "d",
+                Some(&del.rev.to_string()),
+                serde_json::json!({"v": "back"}),
+            ),
+        );
+        assert_eq!(back.rev.pos, 4);
+        assert_eq!(winning_rev(&back.tree).unwrap(), back.rev);
+    }
+
+    /// A tree with the single revision `{pos}-aaa..`.
+    fn single(pos: u64, is_deleted: bool) -> (RevTree, String) {
+        let rev = format!("{pos}-{}", "a".repeat(32));
+        let mut d = doc("d", Some(&rev), serde_json::json!({}));
+        d.deleted = is_deleted;
+        match plan_replicated_edit(None, d, false, 1000).unwrap() {
+            ReplicatedWrite::Write(w) => (w.tree, rev),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Issue 43: a revision at the last generation has no successor.
+    #[test]
+    fn a_stored_revision_at_the_last_generation_cannot_be_edited() {
+        let limit = |err: DocResult| {
+            assert_eq!(err.error.as_deref(), Some("bad_request"));
+            assert_eq!(
+                err.reason.as_deref(),
+                Some("Revision generation limit reached")
+            );
+        };
+        let (tree, rev) = single(u64::MAX, false);
+        for d in [
+            doc("d", Some(&rev), serde_json::json!({"v": 1})),
+            deleted(doc("d", Some(&rev), serde_json::json!({}))),
+        ] {
+            limit(plan_new_edit(Some(&tree), d, None, true, 1000).unwrap_err());
+        }
+        // Re-creating a tombstone.
+        let (tree, _) = single(u64::MAX, true);
+        let d = doc("d", None, serde_json::json!({"v": 1}));
+        limit(plan_new_edit(Some(&tree), d, None, true, 1000).unwrap_err());
+    }
+
+    #[test]
+    fn an_unknown_revision_at_the_last_generation_conflicts() {
+        let (tree, _) = single(1, false);
+        let rev = format!("{}-{}", u64::MAX, "b".repeat(32));
+        for existing in [None, Some(&tree)] {
+            let d = doc("d", Some(&rev), serde_json::json!({}));
+            let err = plan_new_edit(existing, d, None, true, 1000).unwrap_err();
+            assert_eq!(err.error.as_deref(), Some("conflict"));
+        }
+    }
+
+    #[test]
+    fn the_last_generation_can_be_reached_and_purged() {
+        let (tree, rev) = single(u64::MAX - 1, false);
+        let w = write(Some(&tree), doc("d", Some(&rev), serde_json::json!({})));
+        assert_eq!(w.rev.pos, u64::MAX);
+        for tree in [w.tree, {
+            // Without its parent.
+            let (tree, _) = single(u64::MAX, false);
+            tree
+        }] {
+            let leaf = winning_rev(&tree).unwrap().to_string();
+            let (after, removed) = crate::merge::remove_leaves(&tree, std::slice::from_ref(&leaf));
+            assert_eq!(removed, [leaf]);
+            assert!(after.is_empty());
+        }
     }
 
     #[test]

@@ -115,6 +115,16 @@ assert!(result.ok);
 
 After deletion, `db.get("user:alice")` returns `RouchError::NotFound`. The document still participates in replication so that deletions propagate to other replicas.
 
+### Restoring a Deleted Document
+
+Write it again **without a revision**. The new revision extends the deletion, and if someone else has restored the document first, you get a `Conflict`:
+
+```rust
+db.put("user:alice", serde_json::json!({"name": "Alice"})).await?;
+```
+
+As in CouchDB, an edit, a deletion or an attachment write that names a revision of a deleted document is a `Conflict`, even if it is the revision of the deletion itself. (PouchDB's local adapters accept that one, and so did rouchdb 0.5.)
+
 ## Bulk Docs
 
 Write multiple documents in a single atomic operation. This is more efficient than individual puts, and it is the only way to write documents with explicit revision control.

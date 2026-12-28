@@ -312,3 +312,27 @@ async fn big_numbers_are_served_as_stored() {
     );
     assert_eq!(body.contains(r#""dec":1.50"#), exact, "{body}");
 }
+
+/// Issue 43: a revision at the last generation is a 409 when it is made up
+/// and a 400 when it is stored.
+#[tokio::test]
+async fn revisions_at_the_last_generation() {
+    let app = app();
+    let rev = format!("{}-{}", u64::MAX, "a".repeat(32));
+    put(&app, "/db/n", json!({})).await;
+    for uri in ["/db/n", "/db/missing"] {
+        let resp = put(&app, &format!("{uri}?rev={rev}"), json!({})).await;
+        assert_eq!(resp.status, StatusCode::CONFLICT, "{uri}");
+    }
+    let docs = json!({"new_edits": false, "docs": [{"_id": "d", "_rev": rev}]});
+    let resp = post(&app, "/db/_bulk_docs", docs).await;
+    assert_eq!(resp.status, StatusCode::CREATED);
+    assert_eq!(get(&app, "/db/d").await.json()["_rev"], json!(rev));
+    for resp in [
+        put(&app, &format!("/db/d?rev={rev}"), json!({})).await,
+        put(&app, &format!("/db/d/a.txt?rev={rev}"), json!("x")).await,
+    ] {
+        assert_eq!(resp.status, StatusCode::BAD_REQUEST);
+        assert_eq!(resp.json()["reason"], "Revision generation limit reached");
+    }
+}
