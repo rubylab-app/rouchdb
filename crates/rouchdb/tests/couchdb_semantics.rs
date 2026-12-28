@@ -377,6 +377,9 @@ async fn cookie_login_against_couchdb() {
     let db = Database::http_with_auth(&url.anonymous_url(), &auth);
     db.put("d", serde_json::json!({"v": 1})).await.unwrap();
     assert_eq!(db.get("d").await.unwrap().data["v"], 1);
+
+    auth.logout().await.unwrap();
+    assert_eq!(auth.get_session().await.unwrap().user_ctx.name, None);
 }
 
 // =========================================================================

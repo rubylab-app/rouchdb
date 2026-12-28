@@ -2812,13 +2812,9 @@ async fn replicate_url_credentials_take_precedence_over_env() {
 async fn replicate_errors_in_output_do_not_print_url_password() {
     let (_src_dir, src_path) = setup_db(&[("a", serde_json::json!({"x": 1}))]).await;
 
-    // (credentials in the URL, how they appear in the reported error)
-    for (userinfo, shown) in [
-        // reqwest strips credentials it can decode from its error URLs...
-        ("admin:s3cret", ""),
-        // ...but keeps them when it cannot percent-decode the username.
-        ("ad%FFmin:s3cret", "ad%FFmin:***@"),
-    ] {
+    // The second username cannot be percent-decoded: reqwest keeps such
+    // credentials in its error URLs.
+    for userinfo in ["admin:s3cret", "ad%FFmin:s3cret"] {
         // The checkpoint write fails with a network error naming its URL.
         let fake = spawn_fake_couchdb(
             FakeConfig {
@@ -2844,15 +2840,15 @@ async fn replicate_errors_in_output_do_not_print_url_password() {
             .find(|r| r.method == "PUT")
             .expect("a checkpoint write");
         let v = stdout_json(&output);
-        assert_eq!(
-            v["errors"],
-            serde_json::json!([format!(
-                "checkpoint write failed: database error: error sending request for url (http://{}{}{})",
-                shown,
-                fake.base.trim_start_matches("http://"),
-                checkpoint_put.path
-            )])
+        let errors = v["errors"].as_array().unwrap();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        let prefix = format!(
+            "checkpoint write failed: database error: error sending request for url ({}{}): ",
+            fake.base, checkpoint_put.path
         );
+        // The rest is the cause, whose text depends on the platform.
+        let cause = errors[0].as_str().unwrap().strip_prefix(&prefix);
+        assert!(cause.is_some_and(|c| !c.is_empty()), "{errors:?}");
         assert_eq!(v["docs_written"], 1);
         assert_eq!(
             stderr,

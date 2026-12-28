@@ -19,10 +19,16 @@ This project follows [Semantic Versioning](https://semver.org/). Since we are pr
 ### Fixed
 
 - **Editing a revision of generation `u64::MAX` no longer overflows** ([#43](https://github.com/rubylab-app/rouchdb/issues/43)). A made-up or replicated revision of that generation caused a panic in debug builds and a wrapped generation in release builds. An edit of a stored one is now a `bad_request` ("Revision generation limit reached"), an unknown one is a `conflict`, and the other documents of a `_bulk_docs` are written. Such a document can still be read, replicated and purged.
+- **`AuthClient::logout` reports a rejected request** ([#52](https://github.com/rubylab-app/rouchdb/issues/52)). It returned `Ok(())` for any HTTP response, although after a 401 or a 503 the client keeps sending the session cookie. `get_session` also maps error statuses (`Unauthorized`, `Forbidden`, ...) instead of failing to decode their body.
+- **Network errors of the HTTP adapter name their cause** ([#53](https://github.com/rubylab-app/rouchdb/issues/53)): connection refused, DNS, TLS, timeout or a dropped connection, instead of only `error sending request for url (...)`. This also reaches replication events and results, and the CLI. The text is for diagnosis: it varies with the platform and is not a stable format.
 - **A power cut no longer leaves a redb file that cannot be opened** ([#39](https://github.com/rubylab-app/rouchdb/issues/39)). If power was lost while the file was growing, every later `RedbAdapter::open` could panic inside redb; if it was lost while the file was being created, `open` failed with `invalid data` until the file was deleted. No committed data was lost in either case. The new length is now synced before anything that depends on it (one more sync each time the file grows, not on each commit), and an interrupted creation is recognized and started again on the next `open`. The file format does not change. Files already stranded by an earlier version are not repaired.
 - Opening a file that is not a redb database, or upgrading one that is empty, returns an error that names the file and says so, instead of `I/O error: invalid data`.
 - **`rouchdb-server` ignores empty path segments, so PouchDB can connect** ([#46](https://github.com/rubylab-app/rouchdb/issues/46)). `/{db}/`, `//{db}` and `/{db}/{docid}/` answered 404; they are now the same resource as the path without the extra slashes on every endpoint, as in CouchDB. PouchDB addresses every database as `/{db}/`, so none of its operations worked. An encoded slash (`%2F`) is still part of the name: attachment names and `_local` ids that end in `/` or contain `//` need it.
 - **`DELETE /{db}?rev=...` no longer destroys the database**: it is a 400 `bad_request`, as in CouchDB. It is usually a document delete whose id is empty, such as PouchDB's `db.remove({_id: '', _rev})`. ([#46](https://github.com/rubylab-app/rouchdb/issues/46))
+
+### Security
+
+- **Errors of the HTTP adapter no longer contain the password of the database URL** in two cases: a username that is not valid UTF-8 once percent-decoded, and a URL without `http://` or `https://`, such as `admin:password@host/db`. ([#53](https://github.com/rubylab-app/rouchdb/issues/53))
 
 ### Acknowledgements
 

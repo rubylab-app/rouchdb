@@ -5,7 +5,7 @@
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 
-use rouchdb_core::error::{Result, RouchError};
+use rouchdb_core::error::Result;
 
 /// A CouchDB session response.
 ///
@@ -83,13 +83,13 @@ impl AuthClient {
             .json(&serde_json::json!({"name": username, "password": password}))
             .send()
             .await
-            .map_err(|e| RouchError::DatabaseError(e.to_string()))?;
+            .map_err(crate::transport_error)?;
         let resp = crate::check_response(resp).await?;
 
         let login = resp
             .json::<LoginResponse>()
             .await
-            .map_err(|e| RouchError::DatabaseError(e.to_string()))?;
+            .map_err(crate::transport_error)?;
         Ok(Session {
             ok: login.ok,
             user_ctx: login.user_ctx.unwrap_or(UserContext {
@@ -100,12 +100,20 @@ impl AuthClient {
     }
 
     /// Log out (delete session cookie).
+    ///
+    /// CouchDB logs a client out by sending a response that clears the
+    /// cookie. After an error the session may still be active and the cookie
+    /// may still be sent, by this client and by every adapter that shares
+    /// it: try again, or drop them all. `Unauthorized` can mean that the
+    /// session had already expired (on a server that requires a valid user).
     pub async fn logout(&self) -> Result<()> {
-        self.client
+        let resp = self
+            .client
             .delete(format!("{}/_session", self.server_url))
             .send()
             .await
-            .map_err(|e| RouchError::DatabaseError(e.to_string()))?;
+            .map_err(crate::transport_error)?;
+        crate::check_response(resp).await?;
         Ok(())
     }
 
@@ -116,11 +124,10 @@ impl AuthClient {
             .get(format!("{}/_session", self.server_url))
             .send()
             .await
-            .map_err(|e| RouchError::DatabaseError(e.to_string()))?;
+            .map_err(crate::transport_error)?;
+        let resp = crate::check_response(resp).await?;
 
-        resp.json::<Session>()
-            .await
-            .map_err(|e| RouchError::DatabaseError(e.to_string()))
+        resp.json::<Session>().await.map_err(crate::transport_error)
     }
 
     /// Create a new user in the `_users` database.
@@ -140,7 +147,7 @@ impl AuthClient {
             .json(&user_doc)
             .send()
             .await
-            .map_err(|e| RouchError::DatabaseError(e.to_string()))?;
+            .map_err(crate::transport_error)?;
         crate::check_response(resp).await?;
 
         Ok(())
@@ -156,7 +163,8 @@ fn user_doc_url(server_url: &str, user_id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::AuthClient;
-    use crate::tests::{json_response, recording_stub_server};
+    use crate::tests::{json_response, recording_stub_server, scripted_server};
+    use rouchdb_core::error::RouchError;
 
     #[tokio::test]
     async fn login_reads_couchdb_session_reply() {
@@ -184,6 +192,54 @@ mod tests {
 
         auth.logout().await.unwrap();
         assert_eq!(*requests.lock().unwrap(), vec!["DELETE /_session HTTP/1.1"]);
+    }
+
+    const LOGIN: &str = "200 OK\r\nSet-Cookie: AuthSession=c2Vzc2lvbg; Version=1; Path=/; HttpOnly";
+    const LOGOUT: &str = "200 OK\r\nSet-Cookie: AuthSession=; Version=1; Path=/; HttpOnly";
+
+    /// Issue 52: a rejected logout is an error, and it can be tried again.
+    #[tokio::test]
+    async fn logout_reports_a_rejected_request() {
+        let ok = || r#"{"ok":true}"#.to_string();
+        let session = r#"{"ok":true,"userCtx":{"name":null,"roles":[]}}"#;
+        let (url, requests) = scripted_server(vec![
+            (LOGIN, r#"{"ok":true,"name":"bob","roles":[]}"#.into()),
+            ("503 Service Unavailable", "upstream down".into()),
+            (LOGOUT, ok()),
+            ("200 OK", session.into()),
+        ])
+        .await;
+        let auth = AuthClient::new(&url);
+        auth.login("bob", "x").await.unwrap();
+        let err = auth.logout().await.unwrap_err();
+        assert!(err.to_string().contains("503"), "{err}");
+        auth.logout().await.unwrap();
+        assert_eq!(auth.get_session().await.unwrap().user_ctx.name, None);
+
+        let requests = requests.lock().unwrap();
+        let sends_session: Vec<bool> = requests
+            .iter()
+            .map(|r| r.header("cookie") == Some("AuthSession=c2Vzc2lvbg"))
+            .collect();
+        // Login, the failed logout, its retry (still with the cookie), and
+        // a request after the logout.
+        assert_eq!(sends_session, [false, true, true, false]);
+    }
+
+    #[tokio::test]
+    async fn session_requests_map_error_statuses() {
+        let unauthorized = r#"{"error":"unauthorized","reason":"Authentication required."}"#;
+        let (url, _) = scripted_server(vec![
+            ("401 Unauthorized", unauthorized.into()),
+            ("401 Unauthorized", unauthorized.into()),
+        ])
+        .await;
+        let auth = AuthClient::new(&url);
+        assert!(matches!(
+            auth.get_session().await,
+            Err(RouchError::Unauthorized)
+        ));
+        assert!(matches!(auth.logout().await, Err(RouchError::Unauthorized)));
     }
 
     #[tokio::test]
