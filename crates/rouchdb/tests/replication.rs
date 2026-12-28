@@ -1432,6 +1432,104 @@ async fn live_pull_from_couchdb_delivers_later_writes() {
     assert_same_state(&remote, &local).await;
 }
 
+/// Write a document every 50 ms until the handle is aborted.
+fn unrelated_writes(url: &str) -> tokio::task::JoinHandle<()> {
+    let db = Database::http(url);
+    tokio::spawn(async move {
+        for i in 0..10_000 {
+            db.put(&format!("other{i}"), serde_json::json!({}))
+                .await
+                .unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+}
+
+#[tokio::test]
+#[ignore = "requires CouchDB"]
+async fn long_polls_on_couchdb() {
+    use rouchdb::{Adapter, ChangesOptions, ChangesWait};
+    use std::time::{Duration, Instant};
+    let url = fresh_remote_db("longpoll").await;
+    // Waits of 500 ms.
+    let db = rouchdb::HttpAdapter::with_options(
+        &url,
+        rouchdb::HttpAdapterOptions {
+            read_timeout: Duration::from_secs(1),
+            ..Default::default()
+        },
+    );
+    Database::http(&url)
+        .put("a", serde_json::json!({}))
+        .await
+        .unwrap();
+    let wait = async |since, id: Option<&str>| {
+        let started = Instant::now();
+        let wait = db
+            .wait_for_changes(ChangesOptions {
+                since,
+                doc_ids: id.map(|id| vec![id.to_string()]),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        (wait, started.elapsed())
+    };
+    let end = db
+        .changes(ChangesOptions::default())
+        .await
+        .unwrap()
+        .last_seq;
+    assert_eq!(wait(Default::default(), None).await.0, ChangesWait::Changed);
+    let (idle, took) = wait(end.clone(), None).await;
+    assert_eq!(idle, ChangesWait::TimedOut);
+    assert!(took >= Duration::from_millis(250), "{took:?}");
+
+    // Each write restarts the timeout of the server, not ours.
+    let writes = unrelated_writes(&url);
+    let (filtered, took) = wait(end.clone(), Some("wanted")).await;
+    assert_eq!(filtered, ChangesWait::TimedOut);
+    assert!(took < Duration::from_secs(1), "{took:?}");
+    assert_eq!(wait(end, None).await.0, ChangesWait::Changed);
+    writes.abort();
+}
+
+#[tokio::test]
+#[ignore = "requires CouchDB"]
+async fn live_pull_from_couchdb_does_not_wait_for_the_poll_interval() {
+    use std::time::Duration;
+    let ids = || ReplicationFilter::DocIds(vec!["wanted".into()]);
+    for filter in [None, Some(ids())] {
+        let url = fresh_remote_db("live_longpoll").await;
+        let remote = Database::http(&url);
+        remote.put("a", serde_json::json!({})).await.unwrap();
+        let writes = filter.is_some().then(|| unrelated_writes(&url));
+        let local = Database::memory("local");
+        let (mut rx, _handle) = Database::http(&url).replicate_to_live(
+            &local,
+            ReplicationOptions {
+                live: true,
+                poll_interval: Duration::from_secs(60),
+                filter,
+                ..Default::default()
+            },
+        );
+        assert!(wait_for(&mut rx, |e| matches!(e, ReplicationEvent::Paused)).await);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        remote.put("wanted", serde_json::json!({})).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while local.get("wanted").await.is_err() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the change was not copied in time");
+        if let Some(writes) = writes {
+            writes.abort();
+        }
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires CouchDB"]
 async fn validator_unauthorized_is_denied_not_retried() {

@@ -30,6 +30,7 @@ This project follows [Semantic Versioning](https://semver.org/). Since we are pr
   - The counters of a live replication are totals since it started instead of those of the last pass.
   - A live replication that ends because of an error sends a `Complete` with `ok: false` and the error.
   - The reason of a plugin rejection is the plugin's message, without the kind of error (`forbidden: `).
+- **Live replication from CouchDB waits for changes with long polls** ([#57](https://github.com/rubylab-app/rouchdb/issues/57)) instead of asking every `poll_interval`: a change is copied at once, and an idle replication sends a few requests per minute instead of two per second. It falls back to polling when those requests fail. Adapters can implement the new `Adapter::wait_for_changes`; `HttpAdapterOptions::longpoll: false` keeps the old behavior.
 
 ### Fixed
 

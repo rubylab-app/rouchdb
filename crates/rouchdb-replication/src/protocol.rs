@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use rouchdb_core::adapter::{Adapter, ChangeNotice};
+use rouchdb_core::adapter::{Adapter, ChangeNotice, ChangesWait};
 use rouchdb_core::document::*;
 use rouchdb_core::error::Result;
 use tokio::sync::{broadcast, mpsc};
@@ -859,9 +859,12 @@ async fn run_replication(
 /// Run continuous (live) replication from source to target.
 ///
 /// Performs an initial one-shot replication, then replicates again each
-/// time the source announces a change ([`Adapter::subscribe`]), or, for a
-/// source that cannot, every `poll_interval`. Runs until the returned
-/// `ReplicationHandle` is cancelled/dropped.
+/// time the source announces a change ([`Adapter::subscribe`]) or, for a
+/// source that cannot, when a wait for one ends
+/// ([`Adapter::wait_for_changes`], as the HTTP adapter does with a long
+/// poll). A source that can do neither, or whose waits fail, is read every
+/// `poll_interval`. Runs until the returned `ReplicationHandle` is
+/// cancelled/dropped.
 ///
 /// Events are emitted through the returned channel receiver. Drain it, or
 /// drop it if you do not need the events: the replication pauses while the
@@ -947,6 +950,7 @@ pub fn replicate_live(
         // `poll_interval` instead.
         let mut notices = source.subscribe();
         let mut target_notices = target.subscribe();
+        let mut waits = SourceWaits::default();
         let mut attempt: u32 = 0;
         // Starts at the caller's `since` (or the checkpoint when unset), then
         // follows each pass's last_seq so polls never rescan the feed. One
@@ -1070,13 +1074,22 @@ pub fn replicate_live(
             }
 
             // Wait for a change on the source (its notifications, or
-            // poll_interval without them) or a reset of the target (its
+            // `SourceWaits` without them) or a reset of the target (its
             // notifications, or its id checked every poll_interval without
             // them).
             if let Some(last_seq) = &since {
                 observer.caught_up(last_seq).await;
             }
             let mut deadline = deadline_after(poll_interval);
+            // Kept while the loop below goes around, so that its request is
+            // not sent again.
+            let wait = waits.next(
+                source.as_ref(),
+                since.clone().unwrap_or_default(),
+                &opts.filter,
+                poll_interval,
+            );
+            tokio::pin!(wait);
             loop {
                 tokio::select! {
                     notice = next_notice(&mut notices), if notices.is_some() => {
@@ -1092,7 +1105,7 @@ pub fn replicate_live(
                         }
                         break;
                     }
-                    _ = tokio::time::sleep_until(deadline), if notices.is_none() => break,
+                    _ = &mut wait, if notices.is_none() => break,
                     notice = next_notice(&mut target_notices), if target_notices.is_some() => {
                         match notice {
                             Ok(notice) if notice.reset => {
@@ -1111,9 +1124,7 @@ pub fn replicate_live(
                             }
                         }
                     }
-                    _ = tokio::time::sleep_until(deadline),
-                        if notices.is_some() && target_notices.is_none() =>
-                    {
+                    _ = tokio::time::sleep_until(deadline), if target_notices.is_none() => {
                         if ids_changed().await {
                             break;
                         }
@@ -1166,6 +1177,79 @@ fn drain_notices(rx: &mut broadcast::Receiver<ChangeNotice>) -> Drained {
             }
             Err(_) => return drained,
         }
+    }
+}
+
+/// How many waits in a row may fail before the source is polled for a while.
+const MAX_FAILED_WAITS: u32 = 3;
+
+/// How long a source whose waits fail is polled before it is waited for again
+/// (for example, because a proxy does not allow long requests).
+const FAILED_WAITS_PAUSE: Duration = Duration::from_secs(5 * 60);
+
+/// A wait that ends without changes before this did not really wait.
+const SHORT_WAIT: Duration = Duration::from_secs(5);
+
+/// The waits for changes of a source without notices, during a live
+/// replication.
+#[derive(Default)]
+struct SourceWaits {
+    failed: u32,
+    /// Poll until then.
+    paused_until: Option<Instant>,
+    /// Where the last wait that found changes started.
+    changed_after: Option<Seq>,
+}
+
+impl SourceWaits {
+    /// Returns when the source's feed is worth reading again: a wait found
+    /// changes or ended, or `poll_interval` passed if the source does not
+    /// wait, answers too soon or fails (the next pass finds out why).
+    async fn next(
+        &mut self,
+        source: &dyn Adapter,
+        since: Seq,
+        filter: &Option<ReplicationFilter>,
+        poll_interval: Duration,
+    ) {
+        let started = Instant::now();
+        let deadline = deadline_after(poll_interval);
+        if self.paused_until.is_none_or(|until| until <= started) {
+            self.paused_until = None;
+            let doc_ids = match filter {
+                Some(ReplicationFilter::DocIds(ids)) => Some(ids.clone()),
+                // Applied by the pass, which also moves the position past
+                // the changes that it excludes.
+                _ => None,
+            };
+            let wait = source
+                .wait_for_changes(ChangesOptions {
+                    since: since.clone(),
+                    doc_ids,
+                    ..Default::default()
+                })
+                .await;
+            if wait.is_ok() {
+                self.failed = 0;
+            }
+            match wait {
+                // Unless the pass after the last wait did not get past them.
+                Ok(ChangesWait::Changed) if self.changed_after.as_ref() != Some(&since) => {
+                    self.changed_after = Some(since);
+                    return;
+                }
+                Ok(ChangesWait::TimedOut) if started.elapsed() >= SHORT_WAIT => return,
+                Ok(_) => {}
+                Err(_) => {
+                    self.failed += 1;
+                    if self.failed == MAX_FAILED_WAITS {
+                        self.failed = 0;
+                        self.paused_until = Some(deadline_after(FAILED_WAITS_PAUSE));
+                    }
+                }
+            }
+        }
+        tokio::time::sleep_until(deadline).await;
     }
 }
 
@@ -2344,6 +2428,8 @@ mod tests {
         assert_eq!(cp["last_seq"], 3);
     }
 
+    type WaitResult = fn() -> Result<ChangesWait>;
+
     /// Faults a [`Faulty`] adapter injects around a memory adapter.
     #[derive(Default)]
     struct Faults {
@@ -2377,6 +2463,8 @@ mod tests {
         /// fail, while `id()` falls back to this value (as an HTTP adapter may
         /// without a server answer).
         offline_id: Option<String>,
+        /// `wait_for_changes` takes this long and gives this result.
+        wait: Option<(Duration, WaitResult)>,
     }
 
     struct Faulty {
@@ -2385,6 +2473,7 @@ mod tests {
         bulk_docs_calls: std::sync::atomic::AtomicUsize,
         bulk_get_calls: std::sync::atomic::AtomicUsize,
         changes_calls: std::sync::atomic::AtomicUsize,
+        waits: std::sync::Mutex<Vec<ChangesOptions>>,
     }
 
     impl Faulty {
@@ -2395,6 +2484,7 @@ mod tests {
                 bulk_docs_calls: std::sync::atomic::AtomicUsize::new(0),
                 bulk_get_calls: std::sync::atomic::AtomicUsize::new(0),
                 changes_calls: std::sync::atomic::AtomicUsize::new(0),
+                waits: Default::default(),
             }
         }
 
@@ -2468,6 +2558,17 @@ mod tests {
             self.changes_calls
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.inner.changes(opts).await
+        }
+        async fn wait_for_changes(&self, opts: ChangesOptions) -> Result<ChangesWait> {
+            self.waits.lock().unwrap().push(opts);
+            let wait = self.faults.lock().unwrap().wait;
+            match wait {
+                Some((time, result)) => {
+                    tokio::time::sleep(time).await;
+                    result()
+                }
+                None => Ok(ChangesWait::Unsupported),
+            }
         }
         async fn revs_diff(&self, revs: HashMap<String, Vec<String>>) -> Result<RevsDiffResponse> {
             self.check_online().await?;
@@ -4280,6 +4381,194 @@ mod tests {
         handle.cancel();
         let events = remaining_events(&mut rx).await;
         assert_eq!(only_complete(&events).errors.len(), 1);
+    }
+
+    // -----------------------------------------------------------------------
+    // Waiting for the changes of a source without notices
+    // -----------------------------------------------------------------------
+
+    fn waiting_source(inner: MemoryAdapter, time: Duration, result: WaitResult) -> Arc<Faulty> {
+        Arc::new(Faulty::new(
+            inner,
+            Faults {
+                wait: Some((time, result)),
+                ..Default::default()
+            },
+        ))
+    }
+
+    /// (waits, passes) of a source so far. A pass over an unchanged source
+    /// reads its feed once.
+    fn traffic(source: &Faulty) -> (usize, usize) {
+        (
+            source.waits.lock().unwrap().len(),
+            source
+                .changes_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+        )
+    }
+
+    const SECOND: Duration = Duration::from_secs(1);
+
+    #[tokio::test(start_paused = true)]
+    async fn a_source_that_answers_too_soon_is_polled() {
+        let results: [WaitResult; 3] = [
+            || Ok(ChangesWait::TimedOut),
+            || Ok(ChangesWait::Unsupported),
+            // It says so again although the pass found nothing.
+            || Ok(ChangesWait::Changed),
+        ];
+        for result in results {
+            let source = waiting_source(numbered_docs(1).await, Duration::ZERO, result);
+            let target = Arc::new(MemoryAdapter::new("target"));
+            let (_rx, _handle) = replicate_live(source.clone(), target, polling(10_000));
+            tokio::time::sleep(65 * SECOND).await;
+            let (waits, passes) = traffic(&source);
+            assert!((6..=8).contains(&waits), "{waits}");
+            assert!((7..=9).contains(&passes), "{passes}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_wait_that_ends_is_followed_by_a_pass_and_another_wait() {
+        let source = waiting_source(numbered_docs(1).await, 25 * SECOND, || {
+            Ok(ChangesWait::TimedOut)
+        });
+        let target = Arc::new(MemoryAdapter::new("target"));
+        let (_rx, _handle) = replicate_live(source.clone(), target, polling(3_600_000));
+        tokio::time::sleep(60 * SECOND).await;
+        assert_eq!(traffic(&source).0, 3);
+        assert!(traffic(&source).1 <= 4);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_waits_fall_back_to_polling() {
+        let source = waiting_source(numbered_docs(1).await, Duration::ZERO, || {
+            Err(RouchError::DatabaseError("gateway timeout".into()))
+        });
+        let target = Arc::new(MemoryAdapter::new("target"));
+        let (mut rx, handle) = replicate_live(source.clone(), target.clone(), polling(1000));
+        until_paused(&mut rx).await;
+        tokio::time::sleep(60 * SECOND).await;
+        let (waits, passes) = traffic(&source);
+        assert_eq!(waits, 3);
+        assert!((55..=65).contains(&passes), "{passes}");
+
+        put_doc(&source.inner, "later", serde_json::json!({})).await;
+        tokio::time::sleep(2 * SECOND).await;
+        assert_eq!(doc_count(target.as_ref()).await, 2);
+
+        // Then it tries again.
+        tokio::time::sleep(FAILED_WAITS_PAUSE).await;
+        assert_eq!(traffic(&source).0, 6);
+        handle.cancel();
+        let events = remaining_events(&mut rx).await;
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, ReplicationEvent::Error(_))),
+            "{events:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_outage_during_a_wait_is_reported_and_retried() {
+        let source = waiting_source(numbered_docs(1).await, 10 * SECOND, || {
+            Err(RouchError::DatabaseError("connection reset".into()))
+        });
+        let id = source.id().await.unwrap();
+        let retries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = retries.clone();
+        let (mut rx, _handle) = replicate_live(
+            source.clone(),
+            Arc::new(MemoryAdapter::new("target")),
+            ReplicationOptions {
+                retry: true,
+                back_off_function: Some(Box::new(move |_| {
+                    counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    SECOND
+                })),
+                ..polling(1000)
+            },
+        );
+        until_paused(&mut rx).await;
+        source.faults.lock().unwrap().offline_id = Some(id);
+        for _ in 0..3 {
+            let event = tokio::time::timeout(15 * SECOND, rx.recv()).await.unwrap();
+            assert!(
+                matches!(&event, Some(ReplicationEvent::Error(m)) if m.contains("offline")),
+                "{event:?}"
+            );
+        }
+        // Only the passes failed after the first wait.
+        assert_eq!(traffic(&source).0, 1);
+        assert!(retries.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_target_reset_is_noticed_during_a_wait() {
+        let source = waiting_source(numbered_docs(3).await, 100_000 * SECOND, || {
+            Ok(ChangesWait::TimedOut)
+        });
+        // Its id is compared.
+        let target = Arc::new(Quiet(MemoryAdapter::new("target")));
+        let (_rx, _handle) = replicate_live(source.clone(), target.clone(), polling(1000));
+        tokio::time::sleep(30 * SECOND).await;
+        assert_eq!(doc_count(target.as_ref()).await, 3);
+        // The checks do not start the wait again.
+        assert_eq!(traffic(&source).0, 1);
+        target.destroy().await.unwrap();
+        tokio::time::sleep(2 * SECOND).await;
+        assert_eq!(doc_count(target.as_ref()).await, 3);
+
+        // It announces the reset; its other notices do not start the wait
+        // again either.
+        let source = waiting_source(numbered_docs(3).await, 100_000 * SECOND, || {
+            Ok(ChangesWait::TimedOut)
+        });
+        let target = Arc::new(MemoryAdapter::new("target"));
+        let (_rx, _handle) = replicate_live(source.clone(), target.clone(), polling(3_600_000));
+        tokio::time::sleep(SECOND).await;
+        put_doc(target.as_ref(), "local", serde_json::json!({})).await;
+        tokio::time::sleep(SECOND).await;
+        assert_eq!(traffic(&source).0, 1);
+        target.destroy().await.unwrap();
+        tokio::time::sleep(SECOND).await;
+        assert_eq!(doc_count(target.as_ref()).await, 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waits_start_at_the_position_and_have_the_doc_ids_filter() {
+        let ids = vec!["d0001".to_string()];
+        let filters = [
+            (None, None, 3),
+            // The feed ends at the last change that matches.
+            (Some(ReplicationFilter::DocIds(ids.clone())), Some(ids), 2),
+            (
+                Some(ReplicationFilter::Selector(serde_json::json!({"v": 1}))),
+                None,
+                3,
+            ),
+        ];
+        for (filter, doc_ids, position) in filters {
+            let source = waiting_source(numbered_docs(3).await, 100 * SECOND, || {
+                Ok(ChangesWait::TimedOut)
+            });
+            let (_rx, _handle) = replicate_live(
+                source.clone(),
+                Arc::new(MemoryAdapter::new("target")),
+                ReplicationOptions {
+                    filter,
+                    ..polling(1000)
+                },
+            );
+            tokio::time::sleep(SECOND).await;
+            let waits = source.waits.lock().unwrap();
+            assert_eq!(waits.len(), 1);
+            assert_eq!(waits[0].since, Seq::Num(position));
+            assert_eq!(waits[0].doc_ids, doc_ids);
+            assert!(waits[0].selector.is_none());
+        }
     }
 
     // -----------------------------------------------------------------------

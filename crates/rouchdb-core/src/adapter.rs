@@ -27,6 +27,21 @@ pub struct ChangeNotice {
     pub reset: bool,
 }
 
+/// What [`Adapter::wait_for_changes`] found.
+///
+/// `#[non_exhaustive]`: treat an unknown value as
+/// [`Unsupported`](ChangesWait::Unsupported).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ChangesWait {
+    /// The feed has something after `since`.
+    Changed,
+    /// Nothing new before the wait ended.
+    TimedOut,
+    /// This adapter, or the server behind it, does not wait: poll it.
+    Unsupported,
+}
+
 impl ChangeNotice {
     /// Document `doc_id` changed at `seq`.
     pub fn new(seq: impl Into<Seq>, doc_id: impl Into<String>) -> Self {
@@ -199,6 +214,22 @@ pub trait Adapter: Send + Sync {
     /// `poll_interval` instead.
     fn subscribe(&self) -> Option<tokio::sync::broadcast::Receiver<ChangeNotice>> {
         None
+    }
+
+    /// Wait until the changes feed has something after `opts.since`, if this
+    /// adapter can; [`ChangesWait::Unsupported`] (the default) means it
+    /// cannot, and live replication reads its feed every `poll_interval`
+    /// instead. Only used for a source without
+    /// [`subscribe`](Adapter::subscribe).
+    ///
+    /// Only `since`, `doc_ids` and `selector` of `opts` count. Like a
+    /// [`ChangeNotice`], the answer is a hint to read the feed again, so it
+    /// may be [`Changed`](ChangesWait::Changed) for a change that the
+    /// filter excludes. A wait has to end by itself after a while, with
+    /// [`TimedOut`](ChangesWait::TimedOut), and dropping the future has to
+    /// stop it.
+    async fn wait_for_changes(&self, _opts: ChangesOptions) -> Result<ChangesWait> {
+        Ok(ChangesWait::Unsupported)
     }
 
     /// Close the database, releasing any held resources.

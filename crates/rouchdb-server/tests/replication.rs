@@ -3,6 +3,8 @@
 mod common;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::time::Duration;
 
 use axum::http::StatusCode;
 use common::*;
@@ -946,7 +948,7 @@ async fn cancel_does_not_wait_for_a_server_that_does_not_answer() {
     gate.open();
 }
 
-/// Live replication from a server, which is polled.
+/// Live replication from a server, which does not announce its changes.
 #[tokio::test]
 async fn live_events_from_a_server() {
     let server_db = Arc::new(Database::memory(DB));
@@ -987,7 +989,7 @@ async fn live_events_from_a_server() {
             "{caught_up:?}"
         );
         assert!(matches!(next().await, ReplicationEvent::Paused));
-        // Several idle polls; the next event is for the next document.
+        // Nothing while idle; the next event is for the next document.
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         if total == 3 {
             server_db.put("d", json!({})).await.unwrap();
@@ -999,4 +1001,160 @@ async fn live_events_from_a_server() {
         matches!(&complete, ReplicationEvent::Complete(r) if r.ok && r.docs_written == 4),
         "{complete:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Long polls
+// ---------------------------------------------------------------------------
+
+/// The requests of a server for its changes feed.
+#[derive(Clone, Default)]
+struct Feeds {
+    waits: Arc<AtomicUsize>,
+    reads: Arc<AtomicUsize>,
+    /// Waits not answered yet, whose client is still there.
+    open: Arc<AtomicUsize>,
+}
+
+/// A server that counts the requests for its changes feed, and its address.
+async fn counting_server() -> (String, Feeds) {
+    let feeds = Feeds::default();
+    let counted = feeds.clone();
+    let app = app_with(Arc::new(Database::memory(DB)), &config()).layer(axum::middleware::from_fn(
+        move |req: axum::extract::Request, next: axum::middleware::Next| {
+            let feeds = counted.clone();
+            async move {
+                if !req.uri().path().ends_with("/_changes") {
+                    return next.run(req).await;
+                }
+                if !req
+                    .uri()
+                    .query()
+                    .is_some_and(|q| q.contains("feed=longpoll"))
+                {
+                    feeds.reads.fetch_add(1, SeqCst);
+                    return next.run(req).await;
+                }
+                feeds.waits.fetch_add(1, SeqCst);
+                feeds.open.fetch_add(1, SeqCst);
+                let guard = OpenWait(feeds.open.clone());
+                // The guard goes away with the body.
+                next.run(req).await.map(|body| {
+                    axum::body::Body::new(http_body_util::BodyExt::map_frame(body, move |frame| {
+                        let _ = &guard;
+                        frame
+                    }))
+                })
+            }
+        },
+    ));
+    let addr = serve(app).await;
+    (format!("http://{addr}/{DB}"), feeds)
+}
+
+struct OpenWait(Arc<AtomicUsize>);
+
+impl Drop for OpenWait {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, SeqCst);
+    }
+}
+
+async fn eventually(what: &str, mut done: impl AsyncFnMut() -> bool) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !done().await {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("not in time: {what}"));
+}
+
+struct Nothing;
+
+#[async_trait::async_trait]
+impl rouchdb::Plugin for Nothing {
+    fn name(&self) -> &str {
+        "nothing"
+    }
+}
+
+#[tokio::test]
+async fn live_replication_from_a_server_waits_with_long_polls() {
+    for plugin in [false, true] {
+        let (url, feeds) = counting_server().await;
+        let writer = Database::http(&url);
+        writer.put("a", json!({})).await.unwrap();
+        let mut remote = Database::http(&url);
+        if plugin {
+            remote = remote.with_plugin(Arc::new(Nothing));
+        }
+        let local = Database::memory("local");
+        let (mut rx, handle) = remote.replicate_to_live(
+            &local,
+            ReplicationOptions {
+                live: true,
+                poll_interval: Duration::from_secs(30),
+                ..Default::default()
+            },
+        );
+        eventually("the first wait", async || feeds.open.load(SeqCst) == 1).await;
+        // Nothing else is sent while idle.
+        let reads = feeds.reads.load(SeqCst);
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert_eq!(feeds.waits.load(SeqCst), 1);
+        assert_eq!(feeds.reads.load(SeqCst), reads);
+
+        for id in ["b", "c"] {
+            writer.put(id, json!({})).await.unwrap();
+            eventually(id, async || local.get(id).await.is_ok()).await;
+            eventually("the next wait", async || feeds.open.load(SeqCst) == 1).await;
+        }
+
+        handle.cancel();
+        let events = tokio::time::timeout(Duration::from_secs(1), async {
+            let mut events = Vec::new();
+            while let Some(event) = rx.recv().await {
+                events.push(event);
+            }
+            events
+        })
+        .await
+        .expect("the replication waited for the request");
+        let paused = events
+            .iter()
+            .filter(|e| matches!(e, ReplicationEvent::Paused))
+            .count();
+        assert_eq!(paused, 3, "{events:?}");
+        eventually("the request is closed", async || {
+            feeds.open.load(SeqCst) == 0
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn long_polls_can_be_turned_off() {
+    let (url, feeds) = counting_server().await;
+    let writer = Database::http(&url);
+    let remote = Database::from_adapter(Arc::new(rouchdb::HttpAdapter::with_options(
+        &url,
+        rouchdb::HttpAdapterOptions {
+            longpoll: false,
+            ..Default::default()
+        },
+    )));
+    let local = Database::memory("local");
+    let (_rx, _handle) = remote.replicate_to_live(
+        &local,
+        ReplicationOptions {
+            live: true,
+            poll_interval: Duration::from_millis(20),
+            ..Default::default()
+        },
+    );
+    eventually("several polls", async || feeds.reads.load(SeqCst) > 3).await;
+    writer.put("a", json!({})).await.unwrap();
+    eventually("the copy", async || local.get("a").await.is_ok()).await;
+    assert_eq!(feeds.waits.load(SeqCst), 0);
 }

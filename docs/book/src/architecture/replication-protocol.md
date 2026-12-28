@@ -270,7 +270,7 @@ pub struct ReplicationOptions {
   `bulk_get`. `Custom` filters after fetching changes.
 - `live` -- enable continuous replication mode.
 - `retry` -- automatically retry on transient errors in live mode.
-- `poll_interval` -- how often to poll for new changes in live mode, when the source cannot announce them (`Adapter::subscribe`). Zero means the default, and `Duration::MAX` never polls.
+- `poll_interval` -- how often to poll for new changes in live mode, when the source can neither announce them (`Adapter::subscribe`) nor wait for them (`Adapter::wait_for_changes`). Zero means the default, and `Duration::MAX` never polls.
 - `back_off_function` -- custom backoff for retries; receives retry count,
   returns delay duration.
 
@@ -345,8 +345,8 @@ continuous loop:
  │         │                                        │
  │    emit CaughtUp, Paused (once)                  │
  │         │                                        │
- │    wait: source change notice, or               │
- │    sleep(poll_interval) without notices         │
+ │    wait: source change notice, long poll,       │
+ │    or else sleep(poll_interval)                 │
  │         │                                        │
  │         └───────→ loop back                      │
  └─────────────────────────────────────────────────┘
@@ -377,8 +377,12 @@ Key implementation details:
   (`Adapter::subscribe`, as the memory and redb adapters do), the loop
   subscribes before the first pass and, once caught up (emitting `Paused`),
   waits for the next notice: a local write is replicated immediately and a
-  change made during a pass triggers another pass. A source that cannot
-  announce changes (a remote CouchDB) is polled: between cycles the loop
+  change made during a pass triggers another pass. For a source that cannot
+  announce changes, the loop calls `Adapter::wait_for_changes`: the HTTP
+  adapter sends `_changes?feed=longpoll&limit=1` with a `timeout` of 25
+  seconds (less with a short read timeout) and the `doc_ids` filter, if any.
+  The answer only starts the next pass, which reads the feed as always. A
+  source that cannot wait either, or whose waits fail, is polled: the loop
   sleeps for `poll_interval`.
 - **Resets:** every pass compares both peers' `Adapter::id()` with the ones
   its cursor belongs to and starts over (new checkpointer, cursor from the
