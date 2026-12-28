@@ -9,8 +9,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
-use axum::extract::DefaultBodyLimit;
-use axum::http::{HeaderValue, Method, header};
+use axum::extract::{DefaultBodyLimit, Request};
+use axum::http::{HeaderValue, Method, Uri, header};
 use axum::response::Response;
 use rouchdb::Database;
 use tower_http::cors::{AllowHeaders, AllowOrigin, CorsLayer};
@@ -171,6 +171,37 @@ fn cors_layer(origins: &[String]) -> Option<CorsLayer> {
     )
 }
 
+/// `path` without its empty segments, or `None` when it has none.
+///
+/// CouchDB splits the raw path at its slashes and drops the empty segments,
+/// so `/db/`, `//db` and `/db//` are all `/db`. An encoded slash (`%2F`) is
+/// part of a segment, not a separator.
+fn canonical_path(path: &str) -> Option<String> {
+    if path == "/" || !(path.contains("//") || path.ends_with('/')) {
+        return None;
+    }
+    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    Some(format!("/{}", segments.join("/")))
+}
+
+/// Request middleware: rewrite the path to its [`canonical_path`]. Clients
+/// such as PouchDB address the database as `/{db}/`.
+async fn normalize_path(mut req: Request) -> Request {
+    if let Some(mut path) = canonical_path(req.uri().path()) {
+        if let Some(query) = req.uri().query() {
+            path.push('?');
+            path.push_str(query);
+        }
+        let mut parts = req.uri().clone().into_parts();
+        // The segments and the query come from a valid URI, so this parses.
+        parts.path_and_query = path.parse().ok();
+        if let Ok(uri) = Uri::from_parts(parts) {
+            *req.uri_mut() = uri;
+        }
+    }
+    req
+}
+
 /// Response middleware: `X-Content-Type-Options: nosniff` on every
 /// response, so browsers never run an attachment or a Fauxton file as
 /// another type than the one it is served with.
@@ -205,7 +236,9 @@ pub fn build_router(db: Arc<Database>, config: &ServerConfig) -> Router {
         .layer(axum::middleware::from_fn_with_state(
             state,
             auth::require_auth,
-        ));
+        ))
+        // Authentication and routing must see the same path.
+        .layer(axum::middleware::map_request(normalize_path));
 
     // CORS goes around authentication so preflights are answered before it
     // and error responses still carry the CORS headers.

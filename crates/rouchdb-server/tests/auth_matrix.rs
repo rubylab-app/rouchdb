@@ -396,6 +396,14 @@ fn rows(fx: &Fixture) -> Vec<Row> {
         json_row(M::PUT, "/db/a", json!({"_rev": r2, "n": 99}), Writes),
         json_row(M::PUT, "/db/fresh", json!({"n": 0}), Writes),
         row(M::DELETE, format!("/db/a?rev={r2}"), Writes),
+        // Extra slashes name the same resources.
+        row(M::GET, "/_all_dbs/", Reads),
+        row(M::GET, "//_all_dbs", Reads),
+        row(M::GET, "/db/", Reads),
+        row(M::GET, "/db//a/", Reads),
+        row(M::GET, "/db/_all_docs/", Reads),
+        json_row(M::POST, "/db/", json!({"_id": "posted"}), Writes),
+        row(M::DELETE, "/db/", Writes),
         // Non-GET methods on `/` are not public (CouchDB answers wrong
         // credentials there with 401 too).
         json_row(M::POST, "/", json!({}), Reads),
@@ -592,7 +600,10 @@ async fn public_endpoints_are_reachable_without_credentials() {
         // `HEAD /` stays public like `GET /`.
         (Method::HEAD, "/"),
         (Method::GET, "/_session"),
+        (Method::GET, "/_session/"),
+        (Method::GET, "//_session"),
         (Method::GET, "/_uuids"),
+        (Method::GET, "/_uuids/"),
         (Method::GET, "/_utils"),
         (Method::GET, "/_utils/"),
         (Method::GET, "/_utils/index.html"),
