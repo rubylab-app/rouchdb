@@ -1,12 +1,14 @@
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 
+use rouchdb::{BulkDocsOptions, Document};
 use rouchdb_core::error::RouchError;
 
+use super::document::resolve_rev;
 use super::set_location;
 use crate::error::AppError;
 use crate::state::AppState;
@@ -18,13 +20,6 @@ pub struct LocalQuery {
 
 fn missing() -> AppError {
     AppError(RouchError::NotFound("missing".into()))
-}
-
-/// Parse a local-document revision (`0-N`) into its counter.
-fn parse_local_rev(rev: &str) -> Result<u64, AppError> {
-    rev.strip_prefix("0-")
-        .and_then(|n| n.parse::<u64>().ok())
-        .ok_or_else(|| AppError(RouchError::BadRequest("Invalid rev format".into())))
 }
 
 /// GET /{db}/_local/{id} — read a local (non-replicated) document.
@@ -55,10 +50,13 @@ pub async fn get_local(
     Ok(Json(serde_json::Value::Object(doc)))
 }
 
-/// PUT /{db}/_local/{id} — write a local document.
+/// PUT /{db}/_local/{id} — write a local document, or delete it with
+/// `_deleted: true`.
 ///
-/// Like CouchDB 3, local documents are not MVCC-checked: the new revision is
-/// `0-(N+1)` where `0-N` is the revision sent (or `0-1` without one).
+/// The rules are those of [`rouchdb_core::write::plan_local_write`], which
+/// `_bulk_docs` uses too: there is no conflict check, and deleting a missing
+/// document succeeds. The adapter is called directly, so that plugins do not
+/// see local writes.
 pub async fn put_local(
     State(state): State<AppState>,
     Path((db, id)): Path<(String, String)>,
@@ -69,30 +67,38 @@ pub async fn put_local(
     state.check_db(&db)?;
     let mut obj = super::json_object_body(&body)?;
 
-    let body_rev = obj
-        .remove("_rev")
-        .and_then(|r| r.as_str().map(String::from));
-    let current = match query.rev.or(body_rev) {
-        Some(rev) => parse_local_rev(&rev)?,
-        None => 0,
+    let body_rev = match obj.remove("_rev") {
+        None => None,
+        Some(serde_json::Value::String(rev)) => Some(rev),
+        Some(_) => {
+            return Err(AppError(RouchError::BadRequest(
+                "Invalid rev format".into(),
+            )));
+        }
     };
-    let rev = format!("0-{}", current + 1);
+    if let Some(rev) = resolve_rev(query.rev, body_rev, &headers)? {
+        obj.insert("_rev".into(), rev.into());
+    }
+    let local_id = format!("_local/{id}");
+    obj.insert("_id".into(), local_id.clone().into());
+    let doc = Document::from_json(serde_json::Value::Object(obj))?;
+    let status = super::put_status(doc.deleted);
 
-    obj.remove("_id");
-    obj.insert("_rev".into(), rev.clone().into());
-    state
+    let result = state
         .db
         .adapter()
-        .put_local(&id, serde_json::Value::Object(obj))
-        .await?;
+        .bulk_docs(vec![doc], BulkDocsOptions::new())
+        .await?
+        .pop()
+        .ok_or_else(|| AppError(RouchError::DatabaseError("no write result".into())))?;
+    let result = super::write_result(result)?;
 
-    let local_id = format!("_local/{id}");
     let mut resp = (
-        StatusCode::CREATED,
+        status,
         Json(serde_json::json!({
             "ok": true,
             "id": local_id,
-            "rev": rev,
+            "rev": result.rev,
         })),
     )
         .into_response();

@@ -10,6 +10,7 @@ This project follows [Semantic Versioning](https://semver.org/). Since we are pr
 
 ### Added
 
+- **`DbInfo::purge_seq`** ([#50](https://github.com/rubylab-app/rouchdb/issues/50)): `Database::info()` reports the purge sequence of the memory, redb and HTTP adapters, and so does `rouchdb info`. It is an `Option<Seq>`, `None` for an adapter that does not report one; custom adapters set it with `DbInfo::with_purge_seq`. Treat the value as opaque: it tells that something was purged, not how much.
 - **`rouchdb-cli` is published on crates.io**: `cargo install rouchdb-cli` installs the `rouchdb` command-line tool (including `rouchdb migrate`) without cloning the repository. It has its own crate README and follows the workspace version. `rouchdb-server`, `rouchdb-bench` and `rouchdb-compat-tests` stay unpublished.
 
 ### Changed
@@ -23,6 +24,10 @@ This project follows [Semantic Versioning](https://semver.org/). Since we are pr
 - Opening a file that is not a redb database, or upgrading one that is empty, returns an error that names the file and says so, instead of `I/O error: invalid data`.
 - **`rouchdb-server` ignores empty path segments, so PouchDB can connect** ([#46](https://github.com/rubylab-app/rouchdb/issues/46)). `/{db}/`, `//{db}` and `/{db}/{docid}/` answered 404; they are now the same resource as the path without the extra slashes on every endpoint, as in CouchDB. PouchDB addresses every database as `/{db}/`, so none of its operations worked. An encoded slash (`%2F`) is still part of the name: attachment names and `_local` ids that end in `/` or contain `//` need it.
 - **`DELETE /{db}?rev=...` no longer destroys the database**: it is a 400 `bad_request`, as in CouchDB. It is usually a document delete whose id is empty, such as PouchDB's `db.remove({_id: '', _rev})`. ([#46](https://github.com/rubylab-app/rouchdb/issues/46))
+- **`PUT /{db}/{docid}` with `_deleted: true` keeps the rest of the body** in the tombstone, as in CouchDB and like `_bulk_docs`; the other fields were lost, so a replication with a selector did not copy the deletion. ([#44](https://github.com/rubylab-app/rouchdb/issues/44)) It answers 200 instead of 201 (also for `_design/` documents), and without a revision it is a 409 on an existing document and a 200 on a missing one instead of a 400. `DELETE` still writes an empty tombstone.
+- **`PUT /{db}/_local/{id}` with `_deleted: true` deletes the document**, with a 200 and revision `0-0`; it used to store it. ([#48](https://github.com/rubylab-app/rouchdb/issues/48)) The endpoint now follows the rules of `_bulk_docs`, so it is stricter, as CouchDB is: a `_deleted` that is not a boolean, an unknown `_` member, a `_rev` that is not a string, and a `?rev`, `_rev` and `If-Match` that disagree are a 400. `_attachments` are dropped. A deletion is accepted with any well-formed revision, there and in `bulk_docs`.
+- **Local revisions and `_find` offsets near `u64::MAX` no longer overflow** in `rouchdb-server`: they caused a panic in debug builds and wrong results in release builds. ([#49](https://github.com/rubylab-app/rouchdb/issues/49))
+- **`GET /{db}` reports the real `purge_seq`** instead of always 0. ([#50](https://github.com/rubylab-app/rouchdb/issues/50))
 
 ### Acknowledgements
 

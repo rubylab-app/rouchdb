@@ -111,6 +111,16 @@ pub(crate) fn json_required(headers: &HeaderMap) -> Option<Response> {
     })
 }
 
+/// Status of a successful `PUT` of a document: CouchDB answers 200 to one
+/// that deletes it (`_deleted: true`) and 201 to any other.
+pub(crate) fn put_status(deleted: bool) -> StatusCode {
+    if deleted {
+        StatusCode::OK
+    } else {
+        StatusCode::CREATED
+    }
+}
+
 /// Turn a failed single-document write result into the matching error.
 pub(crate) fn write_result(result: rouchdb::DocResult) -> Result<rouchdb::DocResult, AppError> {
     if result.ok {

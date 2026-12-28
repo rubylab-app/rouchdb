@@ -1,7 +1,7 @@
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, header};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 
@@ -48,6 +48,7 @@ pub async fn put_design(
         "_id".to_string(),
         serde_json::Value::String(format!("_design/{ddoc}")),
     );
+    let deleted = obj.get("_deleted") == Some(&serde_json::Value::Bool(true));
     let doc_json = serde_json::Value::Object(obj);
 
     let design = rouchdb::DesignDocument::from_json(doc_json).map_err(|_| {
@@ -59,7 +60,7 @@ pub async fn put_design(
     let result = super::write_result(state.db.put_design(design).await?)?;
 
     let mut resp = (
-        StatusCode::CREATED,
+        super::put_status(deleted),
         Json(serde_json::json!({
             "ok": result.ok,
             "id": result.id,

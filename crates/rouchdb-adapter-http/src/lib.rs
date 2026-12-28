@@ -56,6 +56,23 @@ struct CouchDbInfo {
     #[serde(default)]
     doc_del_count: u64,
     update_seq: serde_json::Value, // Can be integer or string depending on CouchDB version
+    #[serde(default)]
+    purge_seq: Option<serde_json::Value>, // `null` is `None`
+}
+
+impl From<CouchDbInfo> for DbInfo {
+    fn from(info: CouchDbInfo) -> Self {
+        let result = DbInfo::new(
+            info.db_name,
+            info.doc_count,
+            info.doc_del_count,
+            parse_seq(&info.update_seq),
+        );
+        match &info.purge_seq {
+            Some(seq) => result.with_purge_seq(parse_seq(seq)),
+            None => result,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -434,12 +451,7 @@ impl Adapter for HttpAdapter {
         let resp = self.check_error(resp).await?;
         let info: CouchDbInfo = read_json(resp).await?;
 
-        Ok(DbInfo::new(
-            info.db_name,
-            info.doc_count,
-            info.doc_del_count,
-            parse_seq(&info.update_seq),
-        ))
+        Ok(info.into())
     }
 
     async fn id(&self) -> Result<String> {
@@ -1133,11 +1145,33 @@ fn encode_query_key(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        CouchDbAllDocsResponse, HttpAdapter, encode_doc_id, encode_query_key,
+        CouchDbAllDocsResponse, CouchDbInfo, HttpAdapter, encode_doc_id, encode_query_key,
         fill_inline_attachment_lengths, urlencoded, winning_open_rev,
     };
     use rouchdb_core::adapter::Adapter;
+    use rouchdb_core::document::{DbInfo, Seq};
     use rouchdb_core::error::RouchError;
+
+    #[test]
+    fn info_decodes_the_purge_seq() {
+        for (purge_seq, expected) in [
+            (Some(serde_json::json!(3)), Some(Seq::Num(3))),
+            (
+                Some(serde_json::json!("3-g1AAAA")),
+                Some(Seq::Str("3-g1AAAA".into())),
+            ),
+            (Some(serde_json::Value::Null), None),
+            (None, None),
+        ] {
+            let mut body = serde_json::json!({"db_name": "d", "doc_count": 1, "update_seq": 5});
+            if let Some(seq) = purge_seq {
+                body["purge_seq"] = seq;
+            }
+            let info: DbInfo = serde_json::from_value::<CouchDbInfo>(body).unwrap().into();
+            assert_eq!(info.purge_seq, expected);
+            assert_eq!(info.update_seq, Seq::Num(5));
+        }
+    }
 
     #[test]
     fn design_and_local_ids_keep_prefix_slash() {

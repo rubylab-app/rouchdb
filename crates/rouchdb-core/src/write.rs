@@ -408,7 +408,8 @@ pub enum LocalWrite {
 /// gone through [`Document::prepare_for_write`]) the way CouchDB does:
 /// local documents are not replicated, listed or versioned in a revision
 /// tree; there is no conflict check, the new revision is `0-(N+1)` where
-/// `0-N` is the revision sent (`0-1` without one), a deletion is `0-0`, and
+/// `0-N` is the revision sent (`0-1` without one), a deletion is `0-0`
+/// whatever revision was sent, and
 /// attachments are not kept.
 pub fn plan_local_write(doc: Document) -> std::result::Result<LocalWrite, DocResult> {
     let local_id = match local_doc_id(&doc.id) {
@@ -421,6 +422,14 @@ pub fn plan_local_write(doc: Document) -> std::result::Result<LocalWrite, DocRes
             ));
         }
     };
+    let result = |rev: String| DocResult::ok(doc.id.clone(), rev);
+    // Before the revision is looked at: CouchDB deletes whatever was sent.
+    if doc.deleted {
+        return Ok(LocalWrite::Delete {
+            result: result("0-0".into()),
+            id: local_id,
+        });
+    }
     let counter = match &doc.rev {
         None => 0,
         Some(rev) if rev.pos == 0 => match rev.hash.parse::<u64>() {
@@ -429,13 +438,6 @@ pub fn plan_local_write(doc: Document) -> std::result::Result<LocalWrite, DocRes
         },
         Some(_) => return Err(error_result(&doc.id, "bad_request", "Invalid rev format")),
     };
-    let result = |rev: String| DocResult::ok(doc.id.clone(), rev);
-    if doc.deleted {
-        return Ok(LocalWrite::Delete {
-            result: result("0-0".into()),
-            id: local_id,
-        });
-    }
     let rev = format!("0-{}", counter.saturating_add(1));
     let mut body = match doc.data {
         serde_json::Value::Object(map) => map,
@@ -1276,11 +1278,13 @@ mod tests {
             LocalWrite::Put { result, .. } => assert_eq!(result.rev.as_deref(), Some("0-42")),
             other => panic!("{other:?}"),
         }
-        match local("_local/x", Some("0-3"), true).unwrap() {
-            LocalWrite::Delete { id, result } => {
-                assert_eq!((id.as_str(), result.rev.as_deref()), ("x", Some("0-0")));
+        for rev in [None, Some("0-3"), Some("1-abc")] {
+            match local("_local/x", rev, true).unwrap() {
+                LocalWrite::Delete { id, result } => {
+                    assert_eq!((id.as_str(), result.rev.as_deref()), ("x", Some("0-0")));
+                }
+                other => panic!("{other:?}"),
             }
-            other => panic!("{other:?}"),
         }
         for rev in ["1-abc", "1-5", "0-x"] {
             let err = local("_local/x", Some(rev), false).unwrap_err();

@@ -1621,7 +1621,29 @@ async fn purge_conflict_loser(mut fx: Fx) {
     );
 }
 
-conformance!(purge: purge_leaf_removes_doc, purge_conflict_loser);
+/// Issue 50: `info` reports the sequence that `purge` returns; it survives a
+/// reopen and goes back to 0 with `destroy`.
+async fn info_reports_the_purge_seq(mut fx: Fx) {
+    let purge_seq = async |db: &Database| db.info().await.unwrap().purge_seq;
+    assert_eq!(purge_seq(fx.db()).await, Some(Seq::Num(0)));
+    for id in ["a", "b"] {
+        let rev = write(fx.db(), serde_json::json!({"_id": id})).await;
+        let res = fx.db().purge(id, vec![rev]).await.unwrap();
+        assert_eq!(purge_seq(fx.db()).await, res.purge_seq.map(Seq::Num));
+    }
+    fx.reopen();
+    assert_eq!(purge_seq(fx.db()).await, Some(Seq::Num(2)));
+    write(fx.db(), serde_json::json!({"_id": "c"})).await;
+    assert_eq!(purge_seq(fx.db()).await, Some(Seq::Num(2)));
+    fx.db().destroy().await.unwrap();
+    assert_eq!(purge_seq(fx.db()).await, Some(Seq::Num(0)));
+}
+
+conformance!(purge:
+    purge_leaf_removes_doc,
+    purge_conflict_loser,
+    info_reports_the_purge_seq,
+);
 
 // === section: facade ===
 
