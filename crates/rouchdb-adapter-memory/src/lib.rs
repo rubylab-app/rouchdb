@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use tokio::sync::{RwLock, broadcast};
 use uuid::Uuid;
 
-use rouchdb_core::adapter::{Adapter, ChangeNotice};
+use rouchdb_core::adapter::{Adapter, ChangeNotice, WriteOp};
 use rouchdb_core::document::*;
 use rouchdb_core::error::{Result, RouchError};
 use rouchdb_core::merge::{
@@ -14,6 +14,7 @@ use rouchdb_core::merge::{
 use rouchdb_core::rev_tree::{
     RevStatus, RevTree, collect_leaves, find_rev_ancestry, revs_info, traverse_rev_tree,
 };
+use rouchdb_core::validate::{WriteBase, WriteContext, WriteGuard, denied_error};
 use rouchdb_core::write::{
     LocalWrite, PlannedWrite, ReplicatedWrite, edit_parent, error_result, local_doc_id,
     local_document, ok_result, plan_local_write, plan_new_edit, plan_replicated_edit,
@@ -38,6 +39,20 @@ struct StoredDoc {
     rev_attachments: HashMap<String, HashMap<String, AttachmentMeta>>,
     /// Current sequence number for this document.
     seq: u64,
+}
+
+impl StoredDoc {
+    /// The document at `rev`, or `None` if its body is not stored.
+    fn document(&self, id: &str, rev: &Revision) -> Option<Document> {
+        let key = rev.to_string();
+        Some(Document {
+            id: id.to_string(),
+            data: self.rev_data.get(&key)?.clone(),
+            deleted: self.rev_deleted.get(&key).copied().unwrap_or_default(),
+            attachments: self.rev_attachments.get(&key).cloned().unwrap_or_default(),
+            rev: Some(rev.clone()),
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -106,6 +121,84 @@ impl MemoryAdapter {
         self
     }
 
+    async fn write_docs(
+        &self,
+        docs: Vec<Document>,
+        opts: BulkDocsOptions,
+        ctx: &WriteContext,
+    ) -> Result<Vec<DocResult>> {
+        let mut inner = self.inner.write().await;
+        let guard = WriteGuard::new(ctx, || Ok(inner.security.clone()))?;
+        let guard = guard.as_ref();
+        let since = inner.update_seq;
+        let mut results = Vec::with_capacity(docs.len());
+
+        for doc in docs {
+            let result = if opts.new_edits {
+                process_doc_new_edits(&mut inner, doc, self.rev_limit, guard)
+            } else {
+                process_doc_replication(&mut inner, doc, self.rev_limit, guard)
+            };
+            results.push(result);
+        }
+
+        self.announce(&inner, since);
+        Ok(results)
+    }
+
+    /// Set (`Some`) or remove (`None`) an attachment of the revision `rev`,
+    /// which is a document update.
+    async fn edit_attachment(
+        &self,
+        doc_id: &str,
+        att_id: &str,
+        rev: &str,
+        new: Option<AttachmentMeta>,
+        ctx: &WriteContext,
+    ) -> Result<DocResult> {
+        let mut inner = self.inner.write().await;
+        let guard = WriteGuard::new(ctx, || Ok(inner.security.clone()))?;
+
+        let stored = inner
+            .docs
+            .get(doc_id)
+            .ok_or_else(|| RouchError::NotFound(doc_id.to_string()))?;
+        let parent: Revision = rev.parse()?;
+
+        // The new revision builds on `rev` (any leaf, not only the winner):
+        // its body, and exactly its attachments with this one changed.
+        let mut doc = stored
+            .document(doc_id, &parent)
+            .ok_or(RouchError::Conflict)?;
+        doc.deleted = false;
+        let parent_atts = doc.attachments.clone();
+        match new {
+            Some(attachment) => {
+                doc.attachments.insert(att_id.to_string(), attachment);
+            }
+            None => {
+                if doc.attachments.remove(att_id).is_none() {
+                    return Err(RouchError::NotFound(format!(
+                        "attachment {}/{}",
+                        doc_id, att_id
+                    )));
+                }
+            }
+        }
+
+        let tree = &stored.rev_tree;
+        let base = WriteBase::of_edit(&doc);
+        let mut plan = plan_new_edit(Some(tree), doc, Some(&parent_atts), false, self.rev_limit)
+            .map_err(attachment_edit_error)?;
+        if let Some(denied) = check(&inner, guard.as_ref(), &mut plan, &base) {
+            return Err(attachment_edit_error(denied));
+        }
+        let since = inner.update_seq;
+        let result = apply_write(&mut inner, plan);
+        self.announce(&inner, since);
+        Ok(result)
+    }
+
     /// Announce the changes recorded after `since` to the subscribers. It
     /// runs under the write lock, once the write is applied: a woken reader
     /// waits for the lock and then sees the change.
@@ -148,6 +241,9 @@ fn empty_changes(opts: &ChangesOptions, update_seq: u64) -> ChangesResponse {
 
 /// Map a failed attachment edit to the error the attachment APIs return.
 fn attachment_edit_error(result: DocResult) -> RouchError {
+    if let Some(denied) = denied_error(&result) {
+        return denied;
+    }
     match result.error.as_deref() {
         Some("conflict") => RouchError::Conflict,
         Some("not_found") => RouchError::NotFound(result.reason.unwrap_or_default()),
@@ -313,21 +409,34 @@ impl Adapter for MemoryAdapter {
         docs: Vec<Document>,
         opts: BulkDocsOptions,
     ) -> Result<Vec<DocResult>> {
-        let mut inner = self.inner.write().await;
-        let since = inner.update_seq;
-        let mut results = Vec::with_capacity(docs.len());
+        self.write_docs(docs, opts, &WriteContext::trusted()).await
+    }
 
-        for doc in docs {
-            let result = if opts.new_edits {
-                process_doc_new_edits(&mut inner, doc, true, self.rev_limit)
-            } else {
-                process_doc_replication(&mut inner, doc, self.rev_limit)
-            };
-            results.push(result);
+    async fn write(&self, op: WriteOp, ctx: &WriteContext) -> Result<Vec<DocResult>> {
+        match op {
+            WriteOp::BulkDocs { docs, opts } => self.write_docs(docs, opts, ctx).await,
+            WriteOp::PutAttachment {
+                doc_id,
+                att_id,
+                rev,
+                data,
+                content_type,
+            } => {
+                let new = Some(AttachmentMeta::new(content_type, data));
+                self.edit_attachment(&doc_id, &att_id, &rev, new, ctx)
+                    .await
+                    .map(|result| vec![result])
+            }
+            WriteOp::RemoveAttachment {
+                doc_id,
+                att_id,
+                rev,
+            } => self
+                .edit_attachment(&doc_id, &att_id, &rev, None, ctx)
+                .await
+                .map(|result| vec![result]),
+            _ => Err(RouchError::BadRequest("write not supported".into())),
         }
-
-        self.announce(&inner, since);
-        Ok(results)
     }
 
     async fn all_docs(&self, opts: AllDocsOptions) -> Result<AllDocsResponse> {
@@ -695,44 +804,9 @@ impl Adapter for MemoryAdapter {
         data: Vec<u8>,
         content_type: &str,
     ) -> Result<DocResult> {
-        let mut inner = self.inner.write().await;
-
-        let stored = inner
-            .docs
-            .get(doc_id)
-            .ok_or_else(|| RouchError::NotFound(doc_id.to_string()))?;
-        let parent: Revision = rev.parse()?;
-        let rev = parent.to_string();
-
-        // The new revision builds on `rev` (any leaf, not only the winner):
-        // its body plus the parent's attachments with this one added.
-        let doc_data = stored
-            .rev_data
-            .get(&rev)
-            .cloned()
-            .ok_or(RouchError::Conflict)?;
-        let parent_atts = stored
-            .rev_attachments
-            .get(&rev)
-            .cloned()
-            .unwrap_or_default();
-        let mut attachments = parent_atts.clone();
-        attachments.insert(att_id.to_string(), AttachmentMeta::new(content_type, data));
-
-        let doc = Document {
-            id: doc_id.to_string(),
-            rev: Some(parent),
-            deleted: false,
-            data: doc_data,
-            attachments,
-        };
-        let tree = stored.rev_tree.clone();
-        let plan = plan_new_edit(Some(&tree), doc, Some(&parent_atts), false, self.rev_limit)
-            .map_err(attachment_edit_error)?;
-        let since = inner.update_seq;
-        let result = apply_write(&mut inner, plan);
-        self.announce(&inner, since);
-        Ok(result)
+        let new = Some(AttachmentMeta::new(content_type, data));
+        self.edit_attachment(doc_id, att_id, rev, new, &WriteContext::trusted())
+            .await
     }
 
     async fn get_attachment(
@@ -772,50 +846,8 @@ impl Adapter for MemoryAdapter {
     }
 
     async fn remove_attachment(&self, doc_id: &str, att_id: &str, rev: &str) -> Result<DocResult> {
-        let mut inner = self.inner.write().await;
-
-        let stored = inner
-            .docs
-            .get(doc_id)
-            .ok_or_else(|| RouchError::NotFound(doc_id.to_string()))?;
-        let parent: Revision = rev.parse()?;
-        let rev = parent.to_string();
-
-        let doc_data = stored
-            .rev_data
-            .get(&rev)
-            .cloned()
-            .ok_or(RouchError::Conflict)?;
-        let parent_atts = stored
-            .rev_attachments
-            .get(&rev)
-            .cloned()
-            .unwrap_or_default();
-        if !parent_atts.contains_key(att_id) {
-            return Err(RouchError::NotFound(format!(
-                "attachment {}/{}",
-                doc_id, att_id
-            )));
-        }
-        let mut attachments = parent_atts.clone();
-        attachments.remove(att_id);
-
-        // Create a new revision (attachment removal is a document update)
-        // whose attachment set is exactly the remaining ones.
-        let doc = Document {
-            id: doc_id.to_string(),
-            rev: Some(parent),
-            deleted: false,
-            data: doc_data,
-            attachments,
-        };
-        let tree = stored.rev_tree.clone();
-        let plan = plan_new_edit(Some(&tree), doc, Some(&parent_atts), false, self.rev_limit)
-            .map_err(attachment_edit_error)?;
-        let since = inner.update_seq;
-        let result = apply_write(&mut inner, plan);
-        self.announce(&inner, since);
-        Ok(result)
+        self.edit_attachment(doc_id, att_id, rev, None, &WriteContext::trusted())
+            .await
     }
 
     async fn get_local(&self, id: &str) -> Result<serde_json::Value> {
@@ -965,8 +997,8 @@ impl Adapter for MemoryAdapter {
 fn process_doc_new_edits(
     inner: &mut Inner,
     mut doc: Document,
-    inherit: bool,
     rev_limit: u64,
+    guard: Option<&WriteGuard>,
 ) -> DocResult {
     if let Err(e) = doc.prepare_for_write() {
         // The bare reason, as CouchDB and replicated writes report it.
@@ -999,17 +1031,44 @@ fn process_doc_new_edits(
     let parent_atts = edit_parent(tree, &doc)
         .and_then(|p| existing.and_then(|s| s.rev_attachments.get(&p.to_string()).cloned()));
 
-    match plan_new_edit(tree, doc, parent_atts.as_ref(), inherit, rev_limit) {
-        Ok(plan) => apply_write(inner, plan),
-        Err(result) => result,
+    let base = WriteBase::of_edit(&doc);
+    let mut plan = match plan_new_edit(tree, doc, parent_atts.as_ref(), true, rev_limit) {
+        Ok(plan) => plan,
+        Err(result) => return result,
+    };
+    match check(inner, guard, &mut plan, &base) {
+        Some(denied) => denied,
+        None => apply_write(inner, plan),
     }
+}
+
+/// Check a planned write; `Some` is the result of a denied one.
+fn check(
+    inner: &Inner,
+    guard: Option<&WriteGuard>,
+    plan: &mut PlannedWrite,
+    base: &WriteBase,
+) -> Option<DocResult> {
+    let guard = guard?;
+    let id = plan.id.clone();
+    let stored = inner.docs.get(&id);
+    guard
+        .check(plan, base, |rev| {
+            Ok(stored.and_then(|s| s.document(&id, rev)))
+        })
+        .expect("reading from memory does not fail")
 }
 
 // ---------------------------------------------------------------------------
 // Document processing (new_edits = false, replication mode)
 // ---------------------------------------------------------------------------
 
-fn process_doc_replication(inner: &mut Inner, doc: Document, rev_limit: u64) -> DocResult {
+fn process_doc_replication(
+    inner: &mut Inner,
+    doc: Document,
+    rev_limit: u64,
+    guard: Option<&WriteGuard>,
+) -> DocResult {
     // CouchDB ignores `_local/` documents in replicated writes (they are
     // never replicated): nothing is stored.
     if local_doc_id(&doc.id).is_some() {
@@ -1023,7 +1082,9 @@ fn process_doc_replication(inner: &mut Inner, doc: Document, rev_limit: u64) -> 
         _ => false,
     };
 
-    let plan = match plan_replicated_edit(existing.map(|s| &s.rev_tree), doc, has_body, rev_limit) {
+    let tree = existing.map(|s| &s.rev_tree);
+    let base = guard.map(|_| WriteBase::of_replicated(tree, &doc));
+    let mut plan = match plan_replicated_edit(tree, doc, has_body, rev_limit) {
         Ok(ReplicatedWrite::Write(plan)) => *plan,
         Ok(ReplicatedWrite::AlreadyStored(result)) => return result,
         Err(result) => return result,
@@ -1042,6 +1103,9 @@ fn process_doc_replication(inner: &mut Inner, doc: Document, rev_limit: u64) -> 
         );
     }
 
+    if let Some(denied) = base.and_then(|base| check(inner, guard, &mut plan, &base)) {
+        return denied;
+    }
     apply_write(inner, plan)
 }
 

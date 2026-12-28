@@ -8,6 +8,7 @@ use serde::Deserialize;
 use rouchdb::{AllDocsOptions, Database, FindOptions, IndexDefinition, SortDirection, SortField};
 use rouchdb_core::error::RouchError;
 
+use crate::auth::User;
 use crate::error::AppError;
 use crate::extract::JsonBody;
 use crate::state::AppState;
@@ -273,10 +274,12 @@ async fn persist_index(
 /// `"exists"` only if that document did not change.
 pub async fn create_index(
     State(state): State<AppState>,
+    user: User,
     Path(db): Path<String>,
     JsonBody(body): JsonBody<CreateIndexBody>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), AppError> {
     let _open = state.open_db(&db).await?;
+    let database = user.database(&state);
 
     let fields = body.index.fields;
     if fields.is_empty() || !fields.iter().all(valid_field) {
@@ -292,7 +295,7 @@ pub async fn create_index(
     });
     let ddoc_id = design_id(body.ddoc.as_deref().unwrap_or(&name));
 
-    let changed = persist_index(&state.db, &ddoc_id, &name, &fields).await?;
+    let changed = persist_index(&database, &ddoc_id, &name, &fields).await?;
     let def = IndexDefinition {
         name,
         fields,
@@ -375,9 +378,11 @@ pub async fn get_indexes(
 /// from its design document (and the document deleted when it was the last).
 pub async fn delete_index(
     State(state): State<AppState>,
+    user: User,
     Path((db, ddoc, itype, name)): Path<(String, String, String, String)>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let _open = state.open_db(&db).await?;
+    let database = user.database(&state);
     if itype != "json" {
         return Err(missing());
     }
@@ -397,10 +402,9 @@ pub async fn delete_index(
     views.remove(&name);
 
     if views.is_empty() {
-        state.db.remove(&ddoc_id, &rev).await?;
+        database.remove(&ddoc_id, &rev).await?;
     } else {
-        state
-            .db
+        database
             .update(&ddoc_id, &rev, serde_json::Value::Object(body))
             .await?;
     }
@@ -417,10 +421,12 @@ pub struct BulkDeleteIndexBody {
 /// POST /{db}/_index/_bulk_delete — delete index design documents.
 pub async fn bulk_delete_indexes(
     State(state): State<AppState>,
+    user: User,
     Path(db): Path<String>,
     JsonBody(body): JsonBody<BulkDeleteIndexBody>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let _open = state.open_db(&db).await?;
+    let database = user.database(&state);
 
     let mut success = Vec::new();
     let mut fail = Vec::new();
@@ -439,7 +445,7 @@ pub async fn bulk_delete_indexes(
             }
         };
         let rev = doc.rev.as_ref().map(|r| r.to_string()).unwrap_or_default();
-        match state.db.remove(&ddoc_id, &rev).await {
+        match database.remove(&ddoc_id, &rev).await {
             Ok(r) if r.ok => {
                 if let Some(views) = doc.data.get("views").and_then(|v| v.as_object()) {
                     for name in views.keys() {

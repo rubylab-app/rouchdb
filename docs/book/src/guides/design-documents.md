@@ -67,7 +67,7 @@ db.delete_design("myapp", &rev).await?;
 | `views` | `HashMap<String, ViewDef>` | JavaScript views (a string `map` and optional `reduce`), by name. |
 | `other_views` | `serde_json::Map<String, Value>` | The other members of `views`, verbatim: the `lib` CommonJS library and the views of a Mango (`language: "query"`) index design document, whose `map` is an object. A name in both maps is written from `views`. |
 | `filters` | `HashMap<String, Value>` | Filter functions (CouchDB accepts a string or an object). |
-| `validate_doc_update` | `Option<String>` | Validation function source. |
+| `validate_doc_update` | `Option<String>` | Validation function source. Stored but not run: write a [validator](plugins.md#validators) instead. |
 | `shows` | `HashMap<String, Value>` | Show functions. |
 | `lists` | `HashMap<String, Value>` | List functions. |
 | `updates` | `HashMap<String, Value>` | Update handler functions. |

@@ -6,8 +6,9 @@ use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 
-use crate::auth::{AuthOutcome, unauthorized};
+use crate::auth::{User, unauthorized};
 use crate::state::AppState;
+use rouchdb::UserContext;
 
 const CLEAR_COOKIE: &str = "AuthSession=; Version=1; Path=/; HttpOnly; SameSite=Strict; Max-Age=0";
 
@@ -15,34 +16,23 @@ const CLEAR_COOKIE: &str = "AuthSession=; Version=1; Path=/; HttpOnly; SameSite=
 ///
 /// Without configured credentials every client is the admin (the historical
 /// "admin party" stub). Otherwise report who the request authenticates as.
-pub async fn get_session(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let Some(auth) = state.auth.as_deref() else {
+pub async fn get_session(
+    State(state): State<AppState>,
+    User(user): User,
+    headers: HeaderMap,
+) -> Response {
+    if state.auth.is_none() && user == UserContext::server_admin() {
         return session_with_cookie(StatusCode::OK);
-    };
-
-    let handler = if headers.contains_key(header::AUTHORIZATION) {
-        "default"
-    } else {
-        "cookie"
-    };
-    match auth.authenticate(&headers) {
-        AuthOutcome::Admin => Json(serde_json::json!({
-            "ok": true,
-            "userCtx": { "name": auth.username(), "roles": ["_admin"] },
-            "info": {
-                "authentication_handlers": ["cookie", "default"],
-                "authenticated": handler,
-            },
-        }))
-        .into_response(),
-        AuthOutcome::BadCredentials => unauthorized("Name or password is incorrect."),
-        AuthOutcome::Anonymous => Json(serde_json::json!({
-            "ok": true,
-            "userCtx": { "name": null, "roles": [] },
-            "info": { "authentication_handlers": ["cookie", "default"] },
-        }))
-        .into_response(),
     }
+    let mut info = serde_json::json!({ "authentication_handlers": ["cookie", "default"] });
+    if user != UserContext::anonymous() {
+        info["authenticated"] = if headers.contains_key(header::AUTHORIZATION) {
+            "default".into()
+        } else {
+            "cookie".into()
+        };
+    }
+    Json(serde_json::json!({ "ok": true, "userCtx": user, "info": info })).into_response()
 }
 
 /// POST /_session — log in with JSON or form-encoded `name` / `password`.

@@ -5,4 +5,5 @@ pub mod error;
 pub mod json;
 pub mod merge;
 pub mod rev_tree;
+pub mod validate;
 pub mod write;

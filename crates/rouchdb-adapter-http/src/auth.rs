@@ -6,6 +6,7 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 
 use rouchdb_core::error::Result;
+pub use rouchdb_core::validate::UserContext;
 
 /// A CouchDB session response.
 ///
@@ -16,16 +17,6 @@ pub struct Session {
     pub ok: bool,
     #[serde(rename = "userCtx")]
     pub user_ctx: UserContext,
-}
-
-/// User context from a session response.
-///
-/// `#[non_exhaustive]`: fields may be added in minor releases.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[non_exhaustive]
-pub struct UserContext {
-    pub name: Option<String>,
-    pub roles: Vec<String>,
 }
 
 /// `POST /_session` reply: CouchDB puts `name` and `roles` at the top level
@@ -92,9 +83,11 @@ impl AuthClient {
             .map_err(crate::transport_error)?;
         Ok(Session {
             ok: login.ok,
-            user_ctx: login.user_ctx.unwrap_or(UserContext {
-                name: login.name,
-                roles: login.roles,
+            user_ctx: login.user_ctx.unwrap_or_else(|| {
+                let mut user = UserContext::anonymous();
+                user.name = login.name;
+                user.roles = login.roles;
+                user
             }),
         })
     }

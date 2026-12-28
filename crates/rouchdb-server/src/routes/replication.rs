@@ -8,6 +8,7 @@ use serde::Deserialize;
 use rouchdb::BulkGetItem;
 use rouchdb_core::error::RouchError;
 
+use crate::auth::ServerAdmin;
 use crate::error::AppError;
 use crate::extract::JsonBody;
 use crate::state::AppState;
@@ -143,6 +144,7 @@ pub async fn bulk_get(
 
 /// POST /{db}/_purge — permanently remove document revisions.
 pub async fn purge(
+    _: ServerAdmin,
     State(state): State<AppState>,
     Path(db): Path<String>,
     JsonBody(body): JsonBody<serde_json::Value>,

@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, broadcast};
 use uuid::Uuid;
 
-use rouchdb_core::adapter::{Adapter, ChangeNotice};
+use rouchdb_core::adapter::{Adapter, ChangeNotice, WriteOp};
 use rouchdb_core::document::*;
 use rouchdb_core::error::{Result, RouchError};
 use rouchdb_core::json::MAX_NESTING_DEPTH;
@@ -19,6 +19,7 @@ use rouchdb_core::rev_tree::{
     NodeOpts, RevNode, RevPath, RevStatus, RevTree, collect_leaves, find_rev_ancestry, rev_exists,
     revs_info, traverse_rev_tree,
 };
+use rouchdb_core::validate::{WriteBase, WriteContext, WriteGuard, denied_error};
 use rouchdb_core::write::{
     LocalWrite, PlannedWrite, ReplicatedWrite, edit_parent, error_result, local_doc_id,
     local_document, ok_result, plan_local_write, plan_new_edit, plan_replicated_edit,
@@ -593,6 +594,30 @@ impl RedbAdapter {
         })
         .await
     }
+
+    async fn write_docs(
+        &self,
+        docs: Vec<Document>,
+        opts: BulkDocsOptions,
+        ctx: WriteContext,
+    ) -> Result<Vec<DocResult>> {
+        let rev_limit = self.rev_limit;
+        self.run_write(move |db| db.bulk_docs(docs, opts, rev_limit, &ctx))
+            .await
+    }
+
+    async fn edit_attachment(
+        &self,
+        doc_id: String,
+        att_id: String,
+        rev: String,
+        new: Option<AttachmentMeta>,
+        ctx: WriteContext,
+    ) -> Result<DocResult> {
+        let rev_limit = self.rev_limit;
+        self.run_write(move |db| db.edit_attachment(&doc_id, &att_id, &rev, new, rev_limit, &ctx))
+            .await
+    }
 }
 
 /// Current on-disk layout version stored in `MetaRecord::schema`.
@@ -706,6 +731,31 @@ where
     Ok(db_err!(table.get(digest))?.map(|g| g.value().to_vec()))
 }
 
+/// The document at `rev`, or `None` if its body is not stored.
+fn load_document<T>(table: &T, doc_id: &str, rev: &Revision) -> Result<Option<Document>>
+where
+    T: ReadableTable<&'static str, &'static [u8]>,
+{
+    let record = load_rev_data(table, doc_id, &rev.to_string())?;
+    Ok(record.map(|record| Document {
+        id: doc_id.to_string(),
+        rev: Some(rev.clone()),
+        deleted: record.deleted,
+        attachments: records_to_meta(&record.attachments),
+        data: record.data,
+    }))
+}
+
+fn read_security<T>(table: &T) -> Result<SecurityDocument>
+where
+    T: ReadableTable<&'static str, &'static [u8]>,
+{
+    match db_err!(table.get(SECURITY_KEY))? {
+        Some(guard) => Ok(serde_json::from_slice(guard.value())?),
+        None => Ok(SecurityDocument::default()),
+    }
+}
+
 fn records_to_meta(records: &HashMap<String, AttachmentRecord>) -> HashMap<String, AttachmentMeta> {
     records
         .iter()
@@ -814,6 +864,9 @@ fn mark_non_leaves_missing(tree: &mut RevTree) -> bool {
 
 /// Map a failed attachment edit to the error the attachment APIs return.
 fn attachment_edit_error(result: DocResult) -> RouchError {
+    if let Some(denied) = denied_error(&result) {
+        return denied;
+    }
     match result.error.as_deref() {
         Some("conflict") => RouchError::Conflict,
         Some("not_found") => RouchError::NotFound(result.reason.unwrap_or_default()),
@@ -872,9 +925,35 @@ impl Adapter for RedbAdapter {
         docs: Vec<Document>,
         opts: BulkDocsOptions,
     ) -> Result<Vec<DocResult>> {
-        let rev_limit = self.rev_limit;
-        self.run_write(move |db| db.bulk_docs(docs, opts, rev_limit))
-            .await
+        self.write_docs(docs, opts, WriteContext::trusted()).await
+    }
+
+    async fn write(&self, op: WriteOp, ctx: &WriteContext) -> Result<Vec<DocResult>> {
+        let ctx = ctx.clone();
+        match op {
+            WriteOp::BulkDocs { docs, opts } => self.write_docs(docs, opts, ctx).await,
+            WriteOp::PutAttachment {
+                doc_id,
+                att_id,
+                rev,
+                data,
+                content_type,
+            } => {
+                let new = Some(AttachmentMeta::new(content_type, data));
+                self.edit_attachment(doc_id, att_id, rev, new, ctx)
+                    .await
+                    .map(|result| vec![result])
+            }
+            WriteOp::RemoveAttachment {
+                doc_id,
+                att_id,
+                rev,
+            } => self
+                .edit_attachment(doc_id, att_id, rev, None, ctx)
+                .await
+                .map(|result| vec![result]),
+            _ => Err(RouchError::BadRequest("write not supported".into())),
+        }
     }
 
     async fn all_docs(&self, opts: AllDocsOptions) -> Result<AllDocsResponse> {
@@ -901,17 +980,10 @@ impl Adapter for RedbAdapter {
         data: Vec<u8>,
         content_type: &str,
     ) -> Result<DocResult> {
-        let (doc_id, att_id, rev, content_type) = (
-            doc_id.to_string(),
-            att_id.to_string(),
-            rev.to_string(),
-            content_type.to_string(),
-        );
-        let rev_limit = self.rev_limit;
-        self.run_write(move |db| {
-            db.put_attachment(&doc_id, &att_id, &rev, data, &content_type, rev_limit)
-        })
-        .await
+        let new = Some(AttachmentMeta::new(content_type, data));
+        let (doc_id, att_id, rev) = (doc_id.into(), att_id.into(), rev.into());
+        self.edit_attachment(doc_id, att_id, rev, new, WriteContext::trusted())
+            .await
     }
 
     async fn get_attachment(
@@ -926,9 +998,8 @@ impl Adapter for RedbAdapter {
     }
 
     async fn remove_attachment(&self, doc_id: &str, att_id: &str, rev: &str) -> Result<DocResult> {
-        let (doc_id, att_id, rev) = (doc_id.to_string(), att_id.to_string(), rev.to_string());
-        let rev_limit = self.rev_limit;
-        self.run_write(move |db| db.remove_attachment(&doc_id, &att_id, &rev, rev_limit))
+        let (doc_id, att_id, rev) = (doc_id.into(), att_id.into(), rev.into());
+        self.edit_attachment(doc_id, att_id, rev, None, WriteContext::trusted())
             .await
     }
 
@@ -1120,22 +1191,24 @@ impl Inner {
         docs: Vec<Document>,
         opts: BulkDocsOptions,
         rev_limit: u64,
+        ctx: &WriteContext,
     ) -> Result<Vec<DocResult>> {
         let write_txn = db_err!(self.db.begin_write())?;
 
         let mut results = Vec::with_capacity(docs.len());
 
         // Read current metadata
-        let mut meta = read_meta(&db_err!(write_txn.open_table(META_TABLE))?)?;
+        let (mut meta, guard) = begin_checked_write(&write_txn, ctx)?;
+        let guard = guard.as_ref();
         let since = meta.update_seq;
 
         {
             let mut tables = WriteTables::open(&write_txn)?;
             for doc in docs {
                 let result = if opts.new_edits {
-                    write_new_edit(&mut tables, &mut meta, doc, rev_limit)?
+                    write_new_edit(&mut tables, &mut meta, doc, rev_limit, guard)?
                 } else {
-                    write_replicated(&mut tables, &mut meta, doc, rev_limit)?
+                    write_replicated(&mut tables, &mut meta, doc, rev_limit, guard)?
                 };
                 results.push(result);
             }
@@ -1491,17 +1564,19 @@ impl Inner {
         Ok(BulkGetResponse::new(results))
     }
 
-    fn put_attachment(
+    /// Set (`Some`) or remove (`None`) an attachment of the revision `rev`,
+    /// which is a document update.
+    fn edit_attachment(
         &self,
         doc_id: &str,
         att_id: &str,
         rev: &str,
-        data: Vec<u8>,
-        content_type: &str,
+        new: Option<AttachmentMeta>,
         rev_limit: u64,
+        ctx: &WriteContext,
     ) -> Result<DocResult> {
         let write_txn = db_err!(self.db.begin_write())?;
-        let mut meta = read_meta(&db_err!(write_txn.open_table(META_TABLE))?)?;
+        let (mut meta, guard) = begin_checked_write(&write_txn, ctx)?;
         let since = meta.update_seq;
 
         let result = {
@@ -1509,23 +1584,35 @@ impl Inner {
             let (tree, seq) = load_doc_record(&tables.docs, doc_id)?
                 .ok_or_else(|| RouchError::NotFound(doc_id.to_string()))?;
             let parent: Revision = rev.parse()?;
-            let rev = parent.to_string();
 
             // The new revision builds on `rev` (any leaf, not only the
-            // winner): its body plus its attachments with this one added.
-            let rd = load_rev_data(&tables.revs, doc_id, &rev)?.ok_or(RouchError::Conflict)?;
-            let parent_atts = records_to_meta(&rd.attachments);
-            let mut attachments = parent_atts.clone();
-            attachments.insert(att_id.to_string(), AttachmentMeta::new(content_type, data));
-            let doc = Document {
-                id: doc_id.to_string(),
-                rev: Some(parent),
-                deleted: false,
-                data: rd.data,
-                attachments,
-            };
-            let plan = plan_new_edit(Some(&tree), doc, Some(&parent_atts), false, rev_limit)
+            // winner): its body, and exactly its attachments with this one
+            // changed. The bytes of a removed one stay stored for older
+            // revisions (compaction drops them once unreferenced).
+            let mut doc =
+                load_document(&tables.revs, doc_id, &parent)?.ok_or(RouchError::Conflict)?;
+            doc.deleted = false;
+            let parent_atts = doc.attachments.clone();
+            match new {
+                Some(attachment) => {
+                    doc.attachments.insert(att_id.to_string(), attachment);
+                }
+                None => {
+                    if doc.attachments.remove(att_id).is_none() {
+                        return Err(RouchError::NotFound(format!(
+                            "attachment {}/{}",
+                            doc_id, att_id
+                        )));
+                    }
+                }
+            }
+
+            let base = WriteBase::of_edit(&doc);
+            let mut plan = plan_new_edit(Some(&tree), doc, Some(&parent_atts), false, rev_limit)
                 .map_err(attachment_edit_error)?;
+            if let Some(denied) = check(&tables, guard.as_ref(), &mut plan, &base)? {
+                return Err(attachment_edit_error(denied));
+            }
             apply_write(&mut tables, &mut meta, Some((&tree, seq)), plan)?
         };
 
@@ -1564,55 +1651,6 @@ impl Inner {
         let atts = load_rev_attachments(&rev_table, doc_id, &rev_str)?.ok_or_else(not_found)?;
         let rec = atts.get(att_id).ok_or_else(not_found)?;
         load_blob(&att_table, &rec.digest)?.ok_or_else(not_found)
-    }
-
-    fn remove_attachment(
-        &self,
-        doc_id: &str,
-        att_id: &str,
-        rev: &str,
-        rev_limit: u64,
-    ) -> Result<DocResult> {
-        let write_txn = db_err!(self.db.begin_write())?;
-        let mut meta = read_meta(&db_err!(write_txn.open_table(META_TABLE))?)?;
-        let since = meta.update_seq;
-
-        let result = {
-            let mut tables = WriteTables::open(&write_txn)?;
-            let (tree, seq) = load_doc_record(&tables.docs, doc_id)?
-                .ok_or_else(|| RouchError::NotFound(doc_id.to_string()))?;
-            let parent: Revision = rev.parse()?;
-            let rev = parent.to_string();
-
-            let rd = load_rev_data(&tables.revs, doc_id, &rev)?.ok_or(RouchError::Conflict)?;
-            if !rd.attachments.contains_key(att_id) {
-                return Err(RouchError::NotFound(format!(
-                    "attachment {}/{}",
-                    doc_id, att_id
-                )));
-            }
-            let parent_atts = records_to_meta(&rd.attachments);
-            let mut attachments = parent_atts.clone();
-            attachments.remove(att_id);
-
-            // A new revision whose attachment set is exactly the remaining
-            // ones. The bytes stay stored for older revisions (compaction
-            // drops them once unreferenced).
-            let doc = Document {
-                id: doc_id.to_string(),
-                rev: Some(parent),
-                deleted: false,
-                data: rd.data,
-                attachments,
-            };
-            let plan = plan_new_edit(Some(&tree), doc, Some(&parent_atts), false, rev_limit)
-                .map_err(attachment_edit_error)?;
-            apply_write(&mut tables, &mut meta, Some((&tree, seq)), plan)?
-        };
-
-        write_meta(&mut db_err!(write_txn.open_table(META_TABLE))?, &meta)?;
-        self.commit_announcing(write_txn, since)?;
-        Ok(result)
     }
 
     fn get_local(&self, id: &str) -> Result<serde_json::Value> {
@@ -1787,10 +1825,7 @@ impl Inner {
     fn get_security(&self) -> Result<SecurityDocument> {
         let read_txn = db_err!(self.db.begin_read())?;
         let table = db_err!(read_txn.open_table(META_TABLE))?;
-        match db_err!(table.get(SECURITY_KEY))? {
-            Some(guard) => Ok(serde_json::from_slice(guard.value())?),
-            None => Ok(SecurityDocument::default()),
-        }
+        read_security(&table)
     }
 
     fn put_security(&self, doc: SecurityDocument) -> Result<()> {
@@ -1808,6 +1843,30 @@ impl Inner {
 // ---------------------------------------------------------------------------
 // Document processing (shared by bulk_docs and the attachment APIs)
 // ---------------------------------------------------------------------------
+
+/// The metadata record, and what checks the writes of this transaction.
+fn begin_checked_write<'a>(
+    txn: &redb::WriteTransaction,
+    ctx: &'a WriteContext,
+) -> Result<(MetaRecord, Option<WriteGuard<'a>>)> {
+    let table = db_err!(txn.open_table(META_TABLE))?;
+    let guard = WriteGuard::new(ctx, || read_security(&table))?;
+    Ok((read_meta(&table)?, guard))
+}
+
+/// Check a planned write; `Some` is the result of a denied one.
+fn check(
+    tables: &WriteTables,
+    guard: Option<&WriteGuard>,
+    plan: &mut PlannedWrite,
+    base: &WriteBase,
+) -> Result<Option<DocResult>> {
+    let Some(guard) = guard else {
+        return Ok(None);
+    };
+    let id = plan.id.clone();
+    guard.check(plan, base, |rev| load_document(&tables.revs, &id, rev))
+}
 
 /// The tables a document write touches, opened once per write transaction.
 struct WriteTables<'txn> {
@@ -1839,6 +1898,7 @@ fn write_new_edit(
     meta: &mut MetaRecord,
     mut doc: Document,
     rev_limit: u64,
+    guard: Option<&WriteGuard>,
 ) -> Result<DocResult> {
     if let Err(e) = doc.prepare_for_write() {
         // The bare reason, as CouchDB and replicated writes report it.
@@ -1877,10 +1937,15 @@ fn write_new_edit(
         None => None,
     };
 
-    match plan_new_edit(tree, doc, parent_atts.as_ref(), true, rev_limit) {
-        Ok(plan) => apply_write(tables, meta, existing.as_ref().map(|(t, s)| (t, *s)), plan),
-        Err(result) => Ok(result),
+    let base = WriteBase::of_edit(&doc);
+    let mut plan = match plan_new_edit(tree, doc, parent_atts.as_ref(), true, rev_limit) {
+        Ok(plan) => plan,
+        Err(result) => return Ok(result),
+    };
+    if let Some(denied) = check(tables, guard, &mut plan, &base)? {
+        return Ok(denied);
     }
+    apply_write(tables, meta, existing.as_ref().map(|(t, s)| (t, *s)), plan)
 }
 
 /// Apply one replicated (`new_edits=false`) write.
@@ -1889,6 +1954,7 @@ fn write_replicated(
     meta: &mut MetaRecord,
     doc: Document,
     rev_limit: u64,
+    guard: Option<&WriteGuard>,
 ) -> Result<DocResult> {
     // CouchDB ignores `_local/` documents in replicated writes (they are
     // never replicated): nothing is stored.
@@ -1906,12 +1972,13 @@ fn write_replicated(
         _ => false,
     };
 
-    let plan =
-        match plan_replicated_edit(existing.as_ref().map(|(t, _)| t), doc, has_body, rev_limit) {
-            Ok(ReplicatedWrite::Write(plan)) => *plan,
-            Ok(ReplicatedWrite::AlreadyStored(result)) => return Ok(result),
-            Err(result) => return Ok(result),
-        };
+    let tree = existing.as_ref().map(|(t, _)| t);
+    let base = guard.map(|_| WriteBase::of_replicated(tree, &doc));
+    let mut plan = match plan_replicated_edit(tree, doc, has_body, rev_limit) {
+        Ok(ReplicatedWrite::Write(plan)) => *plan,
+        Ok(ReplicatedWrite::AlreadyStored(result)) => return Ok(result),
+        Err(result) => return Ok(result),
+    };
 
     // Stubs must refer to bytes we already hold.
     for digest in &plan.required_blobs {
@@ -1924,6 +1991,11 @@ fn write_replicated(
         }
     }
 
+    if let Some(base) = base
+        && let Some(denied) = check(tables, guard, &mut plan, &base)?
+    {
+        return Ok(denied);
+    }
     apply_write(tables, meta, existing.as_ref().map(|(t, s)| (t, *s)), plan)
 }
 

@@ -3,7 +3,8 @@ use std::collections::HashMap;
 use async_trait::async_trait;
 
 use crate::document::*;
-use crate::error::Result;
+use crate::error::{Result, RouchError};
+use crate::validate::WriteContext;
 
 /// A change an adapter committed, announced to the subscribers of
 /// [`Adapter::subscribe`]: one notice per changed document, sent after the
@@ -40,6 +41,33 @@ pub enum ChangesWait {
     TimedOut,
     /// This adapter, or the server behind it, does not wait: poll it.
     Unsupported,
+}
+
+/// A document write, for [`Adapter::write`].
+///
+/// `#[non_exhaustive]`: answer an operation you do not know with an error.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub enum WriteOp {
+    /// [`Adapter::bulk_docs`].
+    BulkDocs {
+        docs: Vec<Document>,
+        opts: BulkDocsOptions,
+    },
+    /// [`Adapter::put_attachment`].
+    PutAttachment {
+        doc_id: String,
+        att_id: String,
+        rev: String,
+        data: Vec<u8>,
+        content_type: String,
+    },
+    /// [`Adapter::remove_attachment`].
+    RemoveAttachment {
+        doc_id: String,
+        att_id: String,
+        rev: String,
+    },
 }
 
 impl ChangeNotice {
@@ -128,6 +156,51 @@ pub trait Adapter: Send + Sync {
         docs: Vec<crate::document::Document>,
         opts: BulkDocsOptions,
     ) -> Result<Vec<DocResult>>;
+
+    /// Write documents on behalf of a user, if the validators of `ctx`
+    /// accept them.
+    ///
+    /// The results are those of the method that `op` names (one for an
+    /// attachment). A document of a `BulkDocs` that is denied has the error
+    /// `forbidden` or `unauthorized` and does not affect the others; a
+    /// denied attachment write is an error.
+    ///
+    /// The default can only do what needs no check
+    /// ([`WriteContext::is_trusted`]): it calls that method, and refuses
+    /// anything else with a `BadRequest` instead of writing it unchecked.
+    /// To support it, call
+    /// [`WriteGuard::check`](crate::validate::WriteGuard::check) on each
+    /// planned write, in the same lock or transaction that stores it. An
+    /// adapter for a remote database cannot do that and should keep the
+    /// default: the server does its own validation.
+    async fn write(&self, op: WriteOp, ctx: &WriteContext) -> Result<Vec<DocResult>> {
+        if !ctx.is_trusted() {
+            return Err(RouchError::BadRequest(
+                "this adapter cannot validate writes".into(),
+            ));
+        }
+        match op {
+            WriteOp::BulkDocs { docs, opts } => self.bulk_docs(docs, opts).await,
+            WriteOp::PutAttachment {
+                doc_id,
+                att_id,
+                rev,
+                data,
+                content_type,
+            } => self
+                .put_attachment(&doc_id, &att_id, &rev, data, &content_type)
+                .await
+                .map(|result| vec![result]),
+            WriteOp::RemoveAttachment {
+                doc_id,
+                att_id,
+                rev,
+            } => self
+                .remove_attachment(&doc_id, &att_id, &rev)
+                .await
+                .map(|result| vec![result]),
+        }
+    }
 
     /// Query all documents, optionally filtered by key range.
     async fn all_docs(&self, opts: AllDocsOptions) -> Result<AllDocsResponse>;
@@ -243,9 +316,7 @@ pub trait Adapter: Send + Sync {
         &self,
         _req: HashMap<String, Vec<String>>,
     ) -> Result<crate::document::PurgeResponse> {
-        Err(crate::error::RouchError::BadRequest(
-            "purge not supported".into(),
-        ))
+        Err(RouchError::BadRequest("purge not supported".into()))
     }
 
     /// Get the security document for this database.
@@ -261,16 +332,13 @@ pub trait Adapter: Send + Sync {
     /// The default returns an error: an adapter that cannot store the
     /// document must not report success and silently drop it.
     async fn put_security(&self, _doc: crate::document::SecurityDocument) -> Result<()> {
-        Err(crate::error::RouchError::BadRequest(
-            "put_security not supported".into(),
-        ))
+        Err(RouchError::BadRequest("put_security not supported".into()))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error::RouchError;
 
     /// An adapter that only implements the required methods.
     struct Minimal;
@@ -350,5 +418,122 @@ mod tests {
         let res = Minimal.put_security(SecurityDocument::default()).await;
         assert!(matches!(res, Err(RouchError::BadRequest(_))), "{:?}", res);
         assert!(Minimal.purge(HashMap::new()).await.is_err());
+    }
+
+    /// Only answers writes, with the name of the method called.
+    struct Writes;
+
+    fn called(method: &str) -> DocResult {
+        DocResult::ok(method, "1-a")
+    }
+
+    #[async_trait]
+    impl Adapter for Writes {
+        async fn info(&self) -> Result<DbInfo> {
+            unimplemented!()
+        }
+        async fn get(&self, _: &str, _: GetOptions) -> Result<Document> {
+            unimplemented!()
+        }
+        async fn bulk_docs(
+            &self,
+            docs: Vec<Document>,
+            opts: BulkDocsOptions,
+        ) -> Result<Vec<DocResult>> {
+            let call = format!("bulk_docs {} {}", docs.len(), opts.new_edits);
+            Ok(vec![called(&call)])
+        }
+        async fn all_docs(&self, _: AllDocsOptions) -> Result<AllDocsResponse> {
+            unimplemented!()
+        }
+        async fn changes(&self, _: ChangesOptions) -> Result<ChangesResponse> {
+            unimplemented!()
+        }
+        async fn revs_diff(&self, _: HashMap<String, Vec<String>>) -> Result<RevsDiffResponse> {
+            unimplemented!()
+        }
+        async fn bulk_get(&self, _: Vec<BulkGetItem>) -> Result<BulkGetResponse> {
+            unimplemented!()
+        }
+        async fn put_attachment(
+            &self,
+            doc: &str,
+            att: &str,
+            rev: &str,
+            data: Vec<u8>,
+            content_type: &str,
+        ) -> Result<DocResult> {
+            Ok(called(&format!(
+                "put {doc} {att} {rev} {data:?} {content_type}"
+            )))
+        }
+        async fn get_attachment(
+            &self,
+            _: &str,
+            _: &str,
+            _: GetAttachmentOptions,
+        ) -> Result<Vec<u8>> {
+            unimplemented!()
+        }
+        async fn remove_attachment(&self, doc: &str, att: &str, rev: &str) -> Result<DocResult> {
+            Ok(called(&format!("remove {doc} {att} {rev}")))
+        }
+        async fn get_local(&self, _: &str) -> Result<serde_json::Value> {
+            unimplemented!()
+        }
+        async fn put_local(&self, _: &str, _: serde_json::Value) -> Result<()> {
+            unimplemented!()
+        }
+        async fn remove_local(&self, _: &str) -> Result<()> {
+            unimplemented!()
+        }
+        async fn compact(&self) -> Result<()> {
+            unimplemented!()
+        }
+        async fn destroy(&self) -> Result<()> {
+            unimplemented!()
+        }
+    }
+
+    #[tokio::test]
+    async fn default_write_dispatches_trusted_writes_and_refuses_the_others() {
+        use crate::validate::UserContext;
+
+        let ids = ["doc_id", "att_id", "1-a"].map(String::from);
+        let [doc_id, att_id, rev] = ids;
+        let ops = [
+            (
+                "bulk_docs 0 false",
+                WriteOp::BulkDocs {
+                    docs: Vec::new(),
+                    opts: BulkDocsOptions::replication(),
+                },
+            ),
+            (
+                "put doc_id att_id 1-a [7] text/plain",
+                WriteOp::PutAttachment {
+                    doc_id: doc_id.clone(),
+                    att_id: att_id.clone(),
+                    rev: rev.clone(),
+                    data: vec![7],
+                    content_type: "text/plain".into(),
+                },
+            ),
+            (
+                "remove doc_id att_id 1-a",
+                WriteOp::RemoveAttachment {
+                    doc_id,
+                    att_id,
+                    rev,
+                },
+            ),
+        ];
+        let anonymous = WriteContext::trusted().with_user(UserContext::anonymous());
+        for (expected, op) in ops {
+            let results = Writes.write(op.clone(), &WriteContext::trusted()).await;
+            assert_eq!(results.unwrap()[0].id, expected);
+            let refused = Writes.write(op, &anonymous).await;
+            assert!(matches!(refused, Err(RouchError::BadRequest(_))));
+        }
     }
 }
