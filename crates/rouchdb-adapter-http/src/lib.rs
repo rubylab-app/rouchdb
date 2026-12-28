@@ -33,15 +33,38 @@ where
         .map_err(|e| RouchError::DatabaseError(e.to_string()))
 }
 
+/// Convert a reqwest error, keeping the text of its causes (connection
+/// refused, DNS, TLS, timeout, ...), which its `Display` leaves out, and
+/// removing the credentials of its URL. The text is for diagnosis: it varies
+/// with the platform and with the versions of the dependencies.
+///
+/// Never store or print the original error: its `Debug` has the whole URL.
+pub(crate) fn transport_error(mut err: reqwest::Error) -> RouchError {
+    if err.url().is_some_and(|url| url.cannot_be_a_base()) {
+        // `user:password@host/db`, without a scheme, parses as a URL whose
+        // scheme is `user`: there is no userinfo to remove.
+        err = err.without_url();
+    } else if let Some(url) = err.url_mut() {
+        // reqwest removes them too, unless it cannot percent-decode them.
+        // Both calls fail only for a URL that cannot have credentials.
+        let _ = url.set_username("");
+        let _ = url.set_password(None);
+    }
+    let mut message = err.to_string();
+    let mut source = std::error::Error::source(&err);
+    while let Some(cause) = source {
+        message.push_str(&format!(": {cause}"));
+        source = cause.source();
+    }
+    RouchError::DatabaseError(message)
+}
+
 /// Read and decode a JSON response body (see [`decode_response`]).
 async fn read_json<T>(resp: reqwest::Response) -> Result<T>
 where
     T: serde::de::DeserializeOwned + Send + 'static,
 {
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| RouchError::DatabaseError(e.to_string()))?;
+    let bytes = resp.bytes().await.map_err(transport_error)?;
     decode_response(&bytes)
 }
 
@@ -348,7 +371,7 @@ impl HttpAdapter {
                 .request(method.clone(), &self.base_url)
                 .send()
                 .await
-                .map_err(|e| RouchError::DatabaseError(e.to_string()))?;
+                .map_err(transport_error)?;
             if resp.status() != reqwest::StatusCode::INTERNAL_SERVER_ERROR || retries == 0 {
                 return Ok(resp);
             }
@@ -447,7 +470,7 @@ impl Adapter for HttpAdapter {
             .get(&self.base_url)
             .send()
             .await
-            .map_err(|e| RouchError::DatabaseError(e.to_string()))?;
+            .map_err(transport_error)?;
         let resp = self.check_error(resp).await?;
         let info: CouchDbInfo = read_json(resp).await?;
 
@@ -473,7 +496,7 @@ impl Adapter for HttpAdapter {
             .get(server)
             .send()
             .await
-            .map_err(|e| RouchError::DatabaseError(e.to_string()))?;
+            .map_err(transport_error)?;
         let root: Option<serde_json::Value> = match resp.error_for_status() {
             Ok(resp) => resp.json().await.ok(),
             Err(_) => None,
@@ -532,7 +555,7 @@ impl Adapter for HttpAdapter {
             .header(reqwest::header::ACCEPT, "application/json")
             .send()
             .await
-            .map_err(|e| RouchError::DatabaseError(e.to_string()))?;
+            .map_err(transport_error)?;
         let resp = self.check_error(resp).await?;
         let json: serde_json::Value = read_json(resp).await?;
 
@@ -593,7 +616,7 @@ impl Adapter for HttpAdapter {
                 .json(&request)
                 .send()
                 .await
-                .map_err(|e| RouchError::DatabaseError(e.to_string()))?;
+                .map_err(transport_error)?;
             let resp = self.check_error(resp).await?;
             read_json(resp).await?
         };
@@ -670,7 +693,7 @@ impl Adapter for HttpAdapter {
         } else {
             self.client.get(&url).send().await
         }
-        .map_err(|e| RouchError::DatabaseError(e.to_string()))?;
+        .map_err(transport_error)?;
         let resp = self.check_error(resp).await?;
         let result: CouchDbAllDocsResponse = read_json(resp).await?;
 
@@ -725,13 +748,13 @@ impl Adapter for HttpAdapter {
                 .json(&body)
                 .send()
                 .await
-                .map_err(|e| RouchError::DatabaseError(e.to_string()))?
+                .map_err(transport_error)?
         } else {
             self.client
                 .get(&url)
                 .send()
                 .await
-                .map_err(|e| RouchError::DatabaseError(e.to_string()))?
+                .map_err(transport_error)?
         };
 
         let resp = self.check_error(resp).await?;
@@ -773,7 +796,7 @@ impl Adapter for HttpAdapter {
             .json(&revs)
             .send()
             .await
-            .map_err(|e| RouchError::DatabaseError(e.to_string()))?;
+            .map_err(transport_error)?;
         let resp = self.check_error(resp).await?;
 
         let results: HashMap<String, RevsDiffResult> = read_json(resp).await?;
@@ -805,7 +828,7 @@ impl Adapter for HttpAdapter {
             .json(&request)
             .send()
             .await
-            .map_err(|e| RouchError::DatabaseError(e.to_string()))?;
+            .map_err(transport_error)?;
         let resp = self.check_error(resp).await?;
 
         let result: CouchDbBulkGetResponse = read_json(resp).await?;
@@ -857,7 +880,7 @@ impl Adapter for HttpAdapter {
             .body(data)
             .send()
             .await
-            .map_err(|e| RouchError::DatabaseError(e.to_string()))?;
+            .map_err(transport_error)?;
         let resp = self.check_error(resp).await?;
         let result: CouchDbPutResponse = read_json(resp).await?;
 
@@ -891,12 +914,9 @@ impl Adapter for HttpAdapter {
             .get(&url)
             .send()
             .await
-            .map_err(|e| RouchError::DatabaseError(e.to_string()))?;
+            .map_err(transport_error)?;
         let resp = self.check_error(resp).await?;
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| RouchError::DatabaseError(e.to_string()))?;
+        let bytes = resp.bytes().await.map_err(transport_error)?;
 
         Ok(bytes.to_vec())
     }
@@ -915,7 +935,7 @@ impl Adapter for HttpAdapter {
             .delete(&url)
             .send()
             .await
-            .map_err(|e| RouchError::DatabaseError(e.to_string()))?;
+            .map_err(transport_error)?;
         let resp = self.check_error(resp).await?;
         let result: CouchDbPutResponse = read_json(resp).await?;
 
@@ -936,7 +956,7 @@ impl Adapter for HttpAdapter {
             .get(&url)
             .send()
             .await
-            .map_err(|e| RouchError::DatabaseError(e.to_string()))?;
+            .map_err(transport_error)?;
         let resp = self.check_error(resp).await?;
         let json: serde_json::Value = read_json(resp).await?;
         Ok(json)
@@ -952,7 +972,7 @@ impl Adapter for HttpAdapter {
             .json(&doc)
             .send()
             .await
-            .map_err(|e| RouchError::DatabaseError(e.to_string()))?;
+            .map_err(transport_error)?;
         self.check_error(resp).await?;
         Ok(())
     }
@@ -972,7 +992,7 @@ impl Adapter for HttpAdapter {
             .delete(&url)
             .send()
             .await
-            .map_err(|e| RouchError::DatabaseError(e.to_string()))?;
+            .map_err(transport_error)?;
         self.check_error(resp).await?;
         Ok(())
     }
@@ -985,7 +1005,7 @@ impl Adapter for HttpAdapter {
             .header("Content-Type", "application/json")
             .send()
             .await
-            .map_err(|e| RouchError::DatabaseError(e.to_string()))?;
+            .map_err(transport_error)?;
         self.check_error(resp).await?;
         Ok(())
     }
@@ -1017,7 +1037,7 @@ impl Adapter for HttpAdapter {
             .json(&req)
             .send()
             .await
-            .map_err(|e| RouchError::DatabaseError(e.to_string()))?;
+            .map_err(transport_error)?;
         let resp = self.check_error(resp).await?;
         let result: PurgeResponse = read_json(resp).await?;
         Ok(result)
@@ -1030,7 +1050,7 @@ impl Adapter for HttpAdapter {
             .get(self.url("_security"))
             .send()
             .await
-            .map_err(|e| RouchError::DatabaseError(e.to_string()))?;
+            .map_err(transport_error)?;
         let resp = self.check_error(resp).await?;
         let doc: SecurityDocument = read_json(resp).await?;
         Ok(doc)
@@ -1044,7 +1064,7 @@ impl Adapter for HttpAdapter {
             .json(&doc)
             .send()
             .await
-            .map_err(|e| RouchError::DatabaseError(e.to_string()))?;
+            .map_err(transport_error)?;
         self.check_error(resp).await?;
         Ok(())
     }
@@ -1151,6 +1171,81 @@ mod tests {
     use rouchdb_core::adapter::Adapter;
     use rouchdb_core::document::{DbInfo, Seq};
     use rouchdb_core::error::RouchError;
+
+    /// Bind a port that accepts connections and answers every request with
+    /// `reply`, then closes the connection; `None` never answers.
+    async fn raw_server(reply: Option<&'static str>) -> std::net::SocketAddr {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut open = Vec::new();
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let _ = socket.read(&mut [0u8; 8192]).await;
+                match reply {
+                    Some(reply) => {
+                        let _ = socket.write_all(reply.as_bytes()).await;
+                        let _ = socket.shutdown().await;
+                    }
+                    None => open.push(socket),
+                }
+            }
+        });
+        addr
+    }
+
+    /// The error of a request to `url`, and its text.
+    async fn transport_failure(url: &str) -> String {
+        let client = super::client_builder(
+            std::time::Duration::from_secs(5),
+            std::time::Duration::from_millis(200),
+        )
+        .build()
+        .unwrap();
+        let err = HttpAdapter::with_client(url, client)
+            .info()
+            .await
+            .unwrap_err();
+        assert!(matches!(err, RouchError::DatabaseError(_)), "{err:?}");
+        for text in [err.to_string(), format!("{err:?}")] {
+            assert!(!text.contains("s3cret"), "password leaked: {text}");
+        }
+        err.to_string()
+    }
+
+    /// Issue 53: the causes of a transport error are reported.
+    #[tokio::test]
+    async fn transport_errors_name_their_cause() {
+        // A port that was free a moment ago.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed = listener.local_addr().unwrap();
+        drop(listener);
+        let text = transport_failure(&format!("http://{closed}/db")).await;
+        assert!(text.contains("tcp connect error"), "{text}");
+        assert!(text.contains(&format!("(http://{closed}/db)")), "{text}");
+
+        let silent = raw_server(None).await;
+        let text = transport_failure(&format!("http://{silent}/db")).await;
+        assert!(text.contains("operation timed out"), "{text}");
+
+        let truncated = "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{\"db_name\"";
+        let addr = raw_server(Some(truncated)).await;
+        let text = transport_failure(&format!("http://{addr}/db")).await;
+        assert!(text.contains("end of file before message length"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn transport_errors_have_no_credentials() {
+        let addr = raw_server(Some("")).await;
+        // reqwest removes the first by itself, not the second.
+        for userinfo in ["admin:s3cret", "ad%FFmin:s3cret"] {
+            let text = transport_failure(&format!("http://{userinfo}@{addr}/db")).await;
+            assert!(text.contains(&format!("(http://{addr}/db)")), "{text}");
+        }
+        // Without a scheme, `admin` is the scheme.
+        let text = transport_failure(&format!("admin:s3cret@{addr}/db")).await;
+        assert!(text.contains("URL scheme is not allowed"), "{text}");
+    }
 
     #[test]
     fn info_decodes_the_purge_seq() {

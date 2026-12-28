@@ -24,15 +24,9 @@ impl HttpAdapter {
         if let Some(body) = body {
             request = request.json(body);
         }
-        let response = request
-            .send()
-            .await
-            .map_err(|e| RouchError::DatabaseError(e.to_string()))?;
+        let response = request.send().await.map_err(crate::transport_error)?;
         let status = response.status().as_u16();
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|e| RouchError::DatabaseError(e.to_string()))?;
+        let bytes = response.bytes().await.map_err(crate::transport_error)?;
         let json = crate::decode_response(&bytes).unwrap_or(serde_json::Value::Null);
         Ok((status, json))
     }
