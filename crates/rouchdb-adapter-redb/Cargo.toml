@@ -16,7 +16,9 @@ rouchdb-core = { path = "../rouchdb-core", version = "0.5.1" }
 async-trait = "0.1.68"
 base64 = "0.22.1"
 md-5 = "0.10"
-redb = "2.3"
+redb = "4.6"
+# Only reads the files of rouchdb 0.5 and earlier, to convert them.
+redb2 = { package = "redb", version = "2.6" }
 serde = { version = "1.0.185", features = ["derive"] }
 serde_json = { version = "1.0.106", features = ["unbounded_depth"] }
 tokio = { version = "1.37", features = ["rt", "sync"] }

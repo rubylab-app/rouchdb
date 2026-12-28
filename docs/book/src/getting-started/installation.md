@@ -15,7 +15,7 @@ serde_json = "1"
 
 This gives you local storage (redb), HTTP client, replication, queries, and the high-level `Database` API.
 
-RouchDB requires Rust 1.88 or newer.
+RouchDB requires Rust 1.90 or newer.
 
 ## TLS Backend
 
@@ -90,7 +90,7 @@ This installs the `rouchdb` binary. Usage examples:
 # Show database info
 rouchdb info mydb.redb
 
-# Upgrade a file written by rouchdb 0.4 (writes a verified backup first)
+# Upgrade a file written by rouchdb 0.5 or earlier (writes a verified backup first)
 rouchdb migrate mydb.redb
 
 # Get a document by ID
@@ -175,7 +175,7 @@ Options:
       --trust-proxy                Trust X-Forwarded-Proto from a reverse proxy [env: ROUCHDB_TRUST_PROXY]
       --max-request-size <BYTES>   Largest accepted request body [default: 67108864]
       --session-timeout <SECONDS>  Idle lifetime of a _session cookie [default: 600]
-      --upgrade                    Upgrade a file written by rouchdb 0.4 (after a verified backup)
+      --upgrade                    Upgrade a file written by an older version (after a verified backup)
 ```
 
 `rouchdb-server --help` describes every option. Switches set through the

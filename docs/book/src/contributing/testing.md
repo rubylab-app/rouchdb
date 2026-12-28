@@ -303,7 +303,7 @@ A test must be able to fail. In particular:
 
 ## On-Disk Compatibility Tests
 
-`crates/rouchdb-compat-tests` (never published) links the rouchdb 0.4.0 release from crates.io next to this version. Its tests write realistic data with 0.4, then check that 0.5 refuses the file without changing it, that the upgrade keeps every document, revision body, attachment and local document, that the backup is identical to the original, and that 0.4 refuses upgraded and newly created files without writing to them. They run with the unit tests (`cargo test --workspace`). Any change to the redb on-disk format must keep them passing, and should add a scenario there.
+`crates/rouchdb-compat-tests` (never published) links the rouchdb 0.4.0 and 0.5.1 releases from crates.io next to this version. Its tests write realistic data with each, then check that this version refuses the file without changing it, that the upgrade keeps every document, revision body, attachment and local document, that the backup is identical to the original, and that the old releases do not open upgraded and newly created files, nor write to them. They run with the unit tests (`cargo test --workspace`). Any change to the redb on-disk format must keep them passing, and should add a scenario there.
 
 ## Benchmarks
 
@@ -332,7 +332,7 @@ GitHub Actions (`.github/workflows/ci.yml`) runs these jobs on every pull reques
 | CouchDB integration tests | `scripts/test-couchdb.sh` against a `couchdb:3.5.1` service container (account lockout off), the non-blocking `scripts/test-blocked.sh` xfail check, and a check that no database was left behind |
 | PouchDB client tests | A PouchDB client on Node against `rouchdb-server` (see [above](#pouchdb-client-tests)) |
 | Benchmarks (build + smoke run) | `cargo bench --no-run`, then every benchmark once in criterion's `--test` mode on 1000 documents |
-| MSRV (1.88) | `cargo check --all-targets --all-features` on Rust 1.88 |
+| MSRV (1.90) | `cargo check --all-targets --all-features` on Rust 1.90 |
 | Clippy on stable/beta | Non-blocking early warning about lints from newer toolchains |
 
 `minimal-versions.yml` resolves every direct dependency to the lowest version its `Cargo.toml` requirement allows (`cargo +nightly update -Z direct-minimal-versions`) and builds, when a manifest changes and weekly. When it fails, raise the requirement to the version the code actually needs, in every crate that declares it.

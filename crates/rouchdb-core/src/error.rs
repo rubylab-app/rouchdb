@@ -34,7 +34,7 @@ pub enum RouchError {
     #[error("database error: {0}")]
     DatabaseError(String),
 
-    /// A redb file written by rouchdb 0.4 or earlier was opened without
+    /// A redb file written by rouchdb 0.5 or earlier was opened without
     /// allowing its upgrade. The file was not modified.
     ///
     /// Upgrade it once with `RedbAdapter::upgrade(path,
@@ -59,12 +59,12 @@ pub type Result<T> = std::result::Result<T, RouchError>;
 
 fn upgrade_required_message(path: &std::path::Path) -> String {
     format!(
-        "{} was written by rouchdb 0.4 or earlier and must be upgraded once before this \
+        "{} was written by rouchdb 0.5 or earlier and must be upgraded once before this \
          version can open it; the file was not modified. From Rust, upgrade it with \
          RedbAdapter::upgrade(path, UpgradePolicy::WithBackup(None)) or open it with \
          Database::open_with(path, name, OpenOptions::new().upgrade(UpgradePolicy::WithBackup(None))); \
          from the command line, run: rouchdb migrate {}. Each writes a verified backup first. \
-         After the upgrade rouchdb 0.4 can no longer open the file",
+         After the upgrade rouchdb 0.5 and earlier can no longer open the file",
         path.display(),
         shell_quote(&path.to_string_lossy())
     )

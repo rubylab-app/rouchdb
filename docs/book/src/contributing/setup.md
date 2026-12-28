@@ -19,7 +19,7 @@ rustc --version
 cargo --version
 ```
 
-The minimum supported Rust version (MSRV) is 1.88, declared as `rust-version` in the root `Cargo.toml`. The toolchain used for development and CI is pinned in `rust-toolchain.toml`; rustup installs it automatically the first time you run `cargo` inside the repository.
+The minimum supported Rust version (MSRV) is 1.90, declared as `rust-version` in the root `Cargo.toml`. The toolchain used for development and CI is pinned in `rust-toolchain.toml`; rustup installs it automatically the first time you run `cargo` inside the repository.
 
 ### Docker (for integration tests)
 

@@ -61,7 +61,7 @@ rouchdb                     <- umbrella: Database struct + re-exports + Plugin t
 ├── rouchdb-server          -> rouchdb, core (Axum HTTP server + Fauxton UI)
 ├── rouchdb-cli             -> rouchdb, core (CLI tool for database inspection + CRUD)
 ├── rouchdb-bench           -> rouchdb, core (criterion benchmarks)
-└── rouchdb-compat-tests    -> core, adapter-redb + rouchdb 0.4.0 from crates.io (cross-version tests)
+└── rouchdb-compat-tests    -> core, adapter-redb + rouchdb 0.4.0 and 0.5.1 from crates.io (cross-version tests)
 ```
 
 ### The Adapter Trait (`rouchdb-core/src/adapter.rs`)
@@ -116,7 +116,7 @@ Clap-based CLI. Read commands: `info`, `get`, `all-docs`, `find`, `changes`, `du
 
 ## Workspace Conventions
 
-- **Edition 2024**, resolver 3, stable Rust (no nightly features). MSRV 1.88 (`rust-version`); the dev/CI toolchain is pinned in `rust-toolchain.toml`
+- **Edition 2024**, resolver 3, stable Rust (no nightly features). MSRV 1.90 (`rust-version`); the dev/CI toolchain is pinned in `rust-toolchain.toml`
 - Workspace-level `version` in root `Cargo.toml` — all crate versions must stay in sync
 - Internal dependency versions must match workspace version (e.g., `rouchdb-core = { path = "../rouchdb-core", version = "0.5.1" }`)
 - All async via Tokio; tests use `#[tokio::test]`
@@ -136,4 +136,4 @@ All 9 library crates must be published to crates.io in dependency order: core �
 
 ## CI
 
-GitHub Actions (`.github/workflows/ci.yml`), all on the toolchain pinned in `rust-toolchain.toml` unless noted, every job with a `timeout-minutes`: fmt + a check that every `#[ignore]` says `"requires CouchDB"` or `"blocked on Fxx"` + clippy `-D warnings` + TLS feature checks, `cargo test --workspace --no-fail-fast` (README examples are doctests of the `rouchdb` crate), the CouchDB suite against a pinned `couchdb:3.5.1` service (plus the non-blocking xfail check and a leftover-database check), `cargo bench --no-run` plus a one-iteration smoke run, an MSRV (1.88) check, and a non-blocking clippy run on stable/beta. `minimal-versions.yml` checks the declared dependency lower bounds with `-Z direct-minimal-versions` (manifest changes + weekly). Non-blocking quality workflows: `coverage.yml` (cargo-llvm-cov on push to main), `mutants.yml` (`cargo mutants --in-diff` on PRs, whole suite including the CouchDB tests; survivors go to the job summary without failing the job), `nightly.yml` (suites repeated 5x with `scripts/repeat-tests.sh`, Linux + macOS). `bench.yml` runs the benchmarks on demand (workflow_dispatch). Docs deploy via `docs.yml` (mdBook → GitHub Pages).
+GitHub Actions (`.github/workflows/ci.yml`), all on the toolchain pinned in `rust-toolchain.toml` unless noted, every job with a `timeout-minutes`: fmt + a check that every `#[ignore]` says `"requires CouchDB"` or `"blocked on Fxx"` + clippy `-D warnings` + TLS feature checks, `cargo test --workspace --no-fail-fast` (README examples are doctests of the `rouchdb` crate), the CouchDB suite against a pinned `couchdb:3.5.1` service (plus the non-blocking xfail check and a leftover-database check), `cargo bench --no-run` plus a one-iteration smoke run, an MSRV (1.90) check, and a non-blocking clippy run on stable/beta. `minimal-versions.yml` checks the declared dependency lower bounds with `-Z direct-minimal-versions` (manifest changes + weekly). Non-blocking quality workflows: `coverage.yml` (cargo-llvm-cov on push to main), `mutants.yml` (`cargo mutants --in-diff` on PRs, whole suite including the CouchDB tests; survivors go to the job summary without failing the job), `nightly.yml` (suites repeated 5x with `scripts/repeat-tests.sh`, Linux + macOS). `bench.yml` runs the benchmarks on demand (workflow_dispatch). Docs deploy via `docs.yml` (mdBook → GitHub Pages).

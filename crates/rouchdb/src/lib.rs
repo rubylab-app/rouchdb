@@ -541,27 +541,26 @@ impl Database {
 
     /// Open or create a persistent database backed by redb.
     ///
-    /// **Files written by rouchdb 0.4 or earlier are not opened**: this
+    /// **Files written by rouchdb 0.5 or earlier are not opened**: this
     /// returns [`RouchError::UpgradeRequired`] and leaves the file untouched.
     /// Upgrade such a file once with `rouchdb migrate <path>` (which keeps a
     /// verified backup), [`RedbAdapter::upgrade`], or
-    /// [`Database::open_with`] and [`UpgradePolicy::WithBackup`]. Upgraded
-    /// files, and files created by 0.5, can no longer be opened by 0.4 (it
-    /// refuses them instead of misreading them). See
-    /// [`RedbAdapter::open`] for details.
+    /// [`Database::open_with`] and [`UpgradePolicy::WithBackup`]. Older
+    /// versions of rouchdb cannot open upgraded files, nor files created by
+    /// 0.6. See [`RedbAdapter::open`] for details.
     pub fn open(path: impl AsRef<Path>, name: &str) -> Result<Self> {
         Self::open_with(path, name, OpenOptions::default())
     }
 
     /// Open or create a persistent database backed by redb, choosing what
-    /// happens to a file written by rouchdb 0.4 or earlier:
+    /// happens to a file written by rouchdb 0.5 or earlier:
     ///
     /// ```no_run
     /// # async fn run() -> rouchdb::Result<()> {
     /// use rouchdb::{Database, OpenOptions, UpgradePolicy};
     ///
-    /// // A 0.4 file is upgraded after a verified backup of it is written to
-    /// // `app.redb.rouchdb-0.4.bak`.
+    /// // A 0.5 file is upgraded after a verified backup of it is written to
+    /// // `app.redb.rouchdb-0.5.bak`.
     /// let db = Database::open_with(
     ///     "app.redb",
     ///     "app",
@@ -571,7 +570,7 @@ impl Database {
     /// # }
     /// ```
     ///
-    /// The first `compact()` after an upgrade deletes the bodies of old
+    /// The first `compact()` after upgrading a 0.4 file deletes the bodies of old
     /// revisions and attachment bytes only they reference (0.4 never
     /// compacted): see [`RedbAdapter::upgrade`]. To get the
     /// [`UpgradeReport`], open the adapter with [`RedbAdapter::open_with`]

@@ -3,7 +3,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use redb::{Database, ReadableTable, TableDefinition};
+use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, broadcast};
 use uuid::Uuid;
@@ -36,7 +36,9 @@ macro_rules! db_err {
 }
 
 // After `db_err!`, which it uses.
+mod analyze;
 mod durable_file;
+mod old_file;
 mod upgrade;
 pub use upgrade::{
     DiscardedRevision, OpenOptions, REPORT_SAMPLE, StoredFormat, UpgradePolicy, UpgradeReport,
@@ -419,35 +421,31 @@ const NOTICE_CAPACITY: usize = 1024;
 impl RedbAdapter {
     /// Open or create a database at the given path.
     ///
-    /// # Files written by rouchdb 0.4 or earlier
+    /// # Files written by rouchdb 0.5 or earlier
     ///
-    /// The on-disk format changed in 0.5, and a file cannot be read by
-    /// both versions. `open` never converts a file written by rouchdb <= 0.4:
-    /// it returns [`RouchError::UpgradeRequired`] and leaves the file
-    /// untouched. Upgrade it once, keeping a backup, with the CLI
+    /// The file format changed in 0.6. `open` never converts a file: it
+    /// returns [`RouchError::UpgradeRequired`] and leaves the file untouched.
+    /// Upgrade it once, keeping a backup, with the CLI
     /// (`rouchdb migrate <path>`), with [`RedbAdapter::upgrade`], or by
     /// opening it with [`RedbAdapter::open_with`] and
-    /// [`UpgradePolicy::WithBackup`]. After the upgrade rouchdb 0.4 refuses
-    /// the file (it fails to open it, with an error saying the file requires
-    /// rouchdb >= 0.5), and so it does files created by 0.5.
+    /// [`UpgradePolicy::WithBackup`]. **There is no way back**: older versions
+    /// of rouchdb cannot open an upgraded file, or one created by 0.6. Only
+    /// the backup still opens in the version that wrote the file.
     ///
-    /// Files written by unreleased 0.5 development builds (which 0.4 cannot
-    /// open either) are upgraded automatically, after a verified backup to
-    /// `<file>.rouchdb-0.5-pre.bak`. A file written by a newer rouchdb (an
-    /// unknown on-disk format) is refused rather than misread. Opening a file
-    /// that is already current writes nothing.
+    /// A file written by a newer rouchdb (an unknown on-disk format) is
+    /// refused rather than misread.
     pub fn open(path: impl AsRef<Path>, name: &str) -> Result<Self> {
         Self::open_with(path, name, OpenOptions::default())
     }
 
     /// Open or create a database at the given path, choosing what happens to
-    /// a file written by rouchdb <= 0.4 ([`OpenOptions::upgrade`]):
+    /// a file written by rouchdb 0.5 or earlier ([`OpenOptions::upgrade`]):
     ///
     /// ```no_run
     /// use rouchdb_adapter_redb::{OpenOptions, RedbAdapter, UpgradePolicy};
     ///
-    /// // Upgrades a 0.4 file after writing a verified backup of it to
-    /// // `app.redb.rouchdb-0.4.bak`.
+    /// // Upgrades a 0.5 file after writing a verified backup of it to
+    /// // `app.redb.rouchdb-0.5.bak`.
     /// let db = RedbAdapter::open_with(
     ///     "app.redb",
     ///     "app",
@@ -459,9 +457,8 @@ impl RedbAdapter {
     /// # Ok::<(), rouchdb_core::error::RouchError>(())
     /// ```
     ///
-    /// The upgrade is one atomic transaction: the file is upgraded
-    /// completely or not at all (see [`RedbAdapter::upgrade`] about what an
-    /// error leaves behind). **Read [`RedbAdapter::upgrade`] about the first
+    /// The file is upgraded completely or not at all. **For a file written by
+    /// rouchdb 0.4 or earlier, read [`RedbAdapter::upgrade`] about the first
     /// compaction afterwards.**
     pub fn open_with(path: impl AsRef<Path>, name: &str, options: OpenOptions) -> Result<Self> {
         let (db, upgrade_report) = upgrade::open_database(path.as_ref(), &options)?;
@@ -484,15 +481,19 @@ impl RedbAdapter {
     /// [`UpgradePolicy::WithBackup`] or [`UpgradePolicy::InPlaceNoBackup`];
     /// a file that already is current is left alone.
     ///
-    /// The upgrade, in one atomic transaction: re-keys attachment bytes by
-    /// digest, moves `_local/` documents that 0.4 stored as ordinary
-    /// documents to the local document store, lower-cases upper-case
-    /// revision ids, counts the documents, moves the metadata to its new
-    /// table and installs the format guard that makes rouchdb 0.4 refuse the
-    /// file. A record it cannot decode stops it with an error naming the
-    /// record (nothing is skipped, nothing is changed); so does a file it
-    /// cannot represent (a `_local/` document stored under two names, or one
-    /// named just `_local/`), before any backup is written.
+    /// The upgrade writes a new file next to the old one
+    /// (`<file>.rouchdb-upgrading`), compares every record with the original,
+    /// and renames it over the old file. The contents of a file written by
+    /// rouchdb 0.5 do not change.
+    ///
+    /// For a file written by rouchdb 0.4 or earlier it also re-keys
+    /// attachment bytes by digest, moves `_local/` documents that 0.4 stored
+    /// as ordinary documents to the local document store, lower-cases
+    /// upper-case revision ids, counts the documents and moves the metadata
+    /// to its new table. A record it cannot decode stops it with an error
+    /// naming the record (nothing is skipped, nothing is changed); so does a
+    /// file it cannot represent (a `_local/` document stored under two names,
+    /// or one named just `_local/`), before any backup is written.
     ///
     /// Lower-casing revision ids can merge two spellings of one revision
     /// (`2-ABC…` and `2-abc…`) and can change which conflicting revision
@@ -500,29 +501,31 @@ impl RedbAdapter {
     /// ([`UpgradeReport::case_duplicate_bodies_discarded`],
     /// [`UpgradeReport::docs_with_changed_winner`]).
     ///
-    /// # Errors
+    /// # Errors and crashes
     ///
-    /// The transaction is committed with two-phase commit, so the file is
-    /// upgraded completely or not at all. An error **before the commit**
-    /// (while writing the backup or applying the upgrade) leaves the file
-    /// exactly as it was, and the backup made for that attempt is removed.
-    /// If **the commit itself** fails, the backup is kept and the error says
-    /// so: if the file still needs upgrading it was not changed (move the
-    /// backup elsewhere, or choose another backup path, before retrying);
-    /// otherwise the upgrade was committed and the backup is the copy of
-    /// the old file.
+    /// The old file is never written to. After an error it is exactly as it
+    /// was, and the backup made for that attempt is removed. If the machine
+    /// or the process stops at any point, the path holds either the old file
+    /// or the upgraded one, complete. In that case a backup may be left, which
+    /// the next attempt does not overwrite (move it, or choose another path),
+    /// and so may an unfinished new file, which the next attempt replaces.
     ///
     /// # Disk space and memory
     ///
-    /// The upgrade needs about twice the file size of free disk space (redb
-    /// copies every page it changes and commits in two phases), and the
-    /// backup about the file size again: about three times the file size
-    /// when backing up. Memory stays small whatever the file size: records
-    /// and attachments are processed one at a time, with a small page cache.
+    /// The new file needs about the size of the old one (up to twice as much
+    /// for one written by rouchdb 0.4 or earlier with many attachments), and
+    /// the backup about the size of the old one again. Memory stays small
+    /// whatever the file size: records and attachments are processed one at a
+    /// time, with a small page cache.
+    ///
+    /// The upgraded file keeps the permissions and, if possible, the owner of
+    /// the old one. A symbolic link keeps pointing to it; another hard link
+    /// keeps the old file.
     ///
     /// # The first compaction after upgrading deletes old data
     ///
-    /// rouchdb 0.4's `compact()` did nothing, so an upgraded file still holds
+    /// This only concerns files written by rouchdb 0.4 or earlier, whose
+    /// `compact()` did nothing: an upgraded one still holds
     /// the bodies of every old revision. The first
     /// [`compact`](Adapter::compact) deletes them, together with attachment
     /// bytes that only old revisions reference (0.4 dropped the attachments
@@ -534,15 +537,15 @@ impl RedbAdapter {
     }
 
     /// Report what [`RedbAdapter::upgrade`] would do to a file, without
-    /// changing it: the file is only read (read transactions), so not a
-    /// byte of it changes and no disk space is used.
+    /// changing it: the file is only read, so not a byte of it changes and
+    /// no disk space is used.
     ///
     /// It runs the upgrade's analysis: it validates every record and
     /// computes the plan, so it refuses a file the upgrade would refuse for
     /// its content, with the same error, and reports the same counts. It
     /// does not exercise the rest of the upgrade (the backup path, writing
-    /// and verifying the backup, free disk space, writing and committing the
-    /// upgrade), which can therefore still fail.
+    /// and verifying the backup, free disk space, writing the new file),
+    /// which can therefore still fail.
     pub fn inspect_upgrade(path: impl AsRef<Path>) -> Result<UpgradeReport> {
         upgrade::upgrade_file(path.as_ref(), &UpgradePolicy::Refuse, true)
     }
@@ -805,17 +808,26 @@ fn rev_data_keys<T>(table: &T, doc_id: &str) -> Result<Vec<String>>
 where
     T: ReadableTable<&'static str, &'static [u8]>,
 {
-    let start = format!("{}\0", doc_id);
-    let end = format!("{}\u{1}", doc_id);
+    let (start, end) = rev_data_range(doc_id);
     let mut keys = Vec::new();
     for entry in db_err!(table.range(start.as_str()..end.as_str()))? {
         let (key, _) = db_err!(entry)?;
-        let key = key.value();
-        if !key[start.len()..].contains('\0') {
-            keys.push(key.to_string());
+        if is_rev_data_key_of(&start, key.value()) {
+            keys.push(key.value().to_string());
         }
     }
     Ok(keys)
+}
+
+/// The range of keys that holds those of `doc_id`.
+fn rev_data_range(doc_id: &str) -> (String, String) {
+    (format!("{}\0", doc_id), format!("{}\u{1}", doc_id))
+}
+
+/// Whether `key`, in the range that starts at `start`, belongs to that
+/// document and not to a longer id.
+fn is_rev_data_key_of(start: &str, key: &str) -> bool {
+    !key[start.len()..].contains('\0')
 }
 
 /// Delete stored bodies of `doc_id` whose revision is not in `keep`.
@@ -2691,17 +2703,12 @@ mod tests {
         txn.commit().unwrap();
     }
 
-    /// Turn a file into the layout of rouchdb <= 0.4: no format guard, and
-    /// `meta` as the record of an unguarded `metadata` table.
-    fn make_legacy(db: &RedbAdapter, meta: &[u8]) {
-        let txn = db.inner.db.begin_write().unwrap();
-        txn.delete_table(upgrade::GUARD_TABLE).unwrap();
-        txn.delete_table(META_TABLE).unwrap();
-        txn.open_table(upgrade::LEGACY_META_TABLE)
-            .unwrap()
-            .insert(META_KEY, meta)
-            .unwrap();
-        txn.commit().unwrap();
+    /// Turn a file into one of rouchdb <= 0.4: written with redb 2, without
+    /// format guard, and with `meta` as the record of its `metadata` table.
+    fn make_legacy(db: RedbAdapter, path: &Path, meta: &[u8]) {
+        put_raw(&db, META_TABLE, META_KEY, meta);
+        drop(db);
+        upgrade::tests::downgrade(path, true);
     }
 
     fn open_upgrading(path: &Path) -> RedbAdapter {
@@ -2757,7 +2764,7 @@ mod tests {
                 }
                 txn.commit().unwrap();
             }
-            make_legacy(&db, br#"{"update_seq":400,"db_uuid":"x"}"#);
+            make_legacy(db, &path, br#"{"update_seq":400,"db_uuid":"x"}"#);
         }
 
         let db = open_upgrading(&path);
@@ -3056,7 +3063,7 @@ mod tests {
             }
             txn.commit().unwrap();
             // A pre-0.5 metadata record (no schema field).
-            make_legacy(&db, br#"{"update_seq":1,"db_uuid":"x"}"#);
+            make_legacy(db, &path, br#"{"update_seq":1,"db_uuid":"x"}"#);
         }
 
         let db = open_upgrading(&path);

@@ -168,17 +168,17 @@ enum Commands {
         target_name: Option<String>,
     },
 
-    /// Upgrade a database file written by rouchdb 0.4 or earlier
+    /// Upgrade a database file written by rouchdb 0.5 or earlier
     ///
     /// Writes a verified backup of the file first (by default
-    /// `<path>.rouchdb-0.4.bak`, which rouchdb 0.4 can still open, or
-    /// `<path>.rouchdb-0.5-pre.bak` for a file of a 0.5 development build),
-    /// then converts the file in one atomic transaction and prints what it
-    /// found. Afterwards rouchdb 0.4 refuses to open the file. Needs about
-    /// three times the file size of free disk space (about twice with
-    /// `--no-backup`). The first `compact` after the upgrade deletes the
-    /// bodies of old revisions and attachment bytes only they reference: read
-    /// the report before compacting.
+    /// `<path>.rouchdb-0.5.bak`, or `<path>.rouchdb-0.4.bak` for a file of
+    /// rouchdb 0.4 or earlier), which the version that wrote it can still
+    /// open, then a new file that replaces the old one, and prints what it
+    /// found. Afterwards older versions cannot open the file. Needs about
+    /// twice the file size of free disk space (three times for a file of
+    /// rouchdb 0.4 or earlier), of which `--no-backup` saves one. After upgrading a file of rouchdb 0.4 or earlier, the
+    /// first `compact` deletes the bodies of old revisions and attachment
+    /// bytes only they reference: read the report before compacting.
     Migrate {
         /// Path to the .redb file
         path: String,
@@ -186,7 +186,7 @@ enum Commands {
         /// exist)
         #[arg(long, value_name = "PATH", conflicts_with = "no_backup")]
         backup: Option<std::path::PathBuf>,
-        /// Upgrade in place without writing a backup
+        /// Upgrade without writing a backup
         #[arg(long)]
         no_backup: bool,
         /// Only report what the upgrade would do; the file is only read
@@ -807,7 +807,7 @@ async fn run(cli: Cli) -> rouchdb::Result<()> {
                 RedbAdapter::upgrade(&path, UpgradePolicy::WithBackup(backup))?
             };
             // The report ends with the advice that fits it (dry run or not,
-            // backup or not, 0.4 or development-build file).
+            // backup or not, which version wrote the file).
             println!("{}", report);
         }
 
