@@ -279,3 +279,134 @@ async fn bulk_delete_removes_index_design_docs() {
     assert!(db.get("_design/my-idx").await.is_err());
     assert!(db.get_indexes().await.is_empty());
 }
+
+// ─── Index names repeated across design documents (issue 41) ────────────────
+
+/// An app whose `dd1` and `dd2` both have an index `by-x`, on `n` and `t`.
+async fn repeated_names(db: &Arc<Database>) -> axum::Router {
+    let app = app_with(db.clone(), &config());
+    for (ddoc, field) in [("dd1", "n"), ("dd2", "t")] {
+        let body = json!({"index": {"fields": [field]}, "name": "by-x", "ddoc": ddoc});
+        let resp = post(&app, "/db/_index", body).await;
+        assert_eq!(
+            resp.json(),
+            json!({"result": "created", "id": format!("_design/{ddoc}"), "name": "by-x"})
+        );
+    }
+    app
+}
+
+/// `(ddoc, fields)` of the JSON indexes in `GET /_index`.
+async fn listed(app: &axum::Router) -> Vec<(serde_json::Value, serde_json::Value)> {
+    let body = get(app, "/db/_index").await.json();
+    let indexes = body["indexes"].as_array().unwrap();
+    indexes[1..]
+        .iter()
+        .map(|i| (i["ddoc"].clone(), i["def"]["fields"].clone()))
+        .collect()
+}
+
+async fn explained_ddoc(app: &axum::Router, selector: serde_json::Value) -> serde_json::Value {
+    let resp = post(app, "/db/_explain", json!({"selector": selector})).await;
+    resp.json()["index"]["ddoc"].clone()
+}
+
+#[tokio::test]
+async fn design_documents_can_share_an_index_name() {
+    let db = Arc::new(Database::memory(DB));
+    let app = repeated_names(&db).await;
+    let both = [
+        (json!("_design/dd1"), json!([{"n": "asc"}])),
+        (json!("_design/dd2"), json!([{"t": "asc"}])),
+    ];
+    assert_eq!(listed(&app).await, both);
+    assert_eq!(db.get_indexes().await.len(), 2);
+    let ddoc = explained_ddoc(&app, json!({"n": 1})).await;
+    assert_eq!(ddoc, "_design/dd1");
+    let ddoc = explained_ddoc(&app, json!({"t": 1})).await;
+    assert_eq!(ddoc, "_design/dd2");
+
+    let resp = delete(&app, "/db/_index/dd2/json/by-x").await;
+    assert_eq!(resp.status, StatusCode::OK);
+    assert_eq!(listed(&app).await, both[..1]);
+    let ddoc = explained_ddoc(&app, json!({"n": 1})).await;
+    assert_eq!(ddoc, "_design/dd1");
+    assert!(explained_ddoc(&app, json!({"t": 1})).await.is_null());
+}
+
+#[tokio::test]
+async fn bulk_delete_keeps_the_same_name_of_other_design_documents() {
+    let db = Arc::new(Database::memory(DB));
+    let app = repeated_names(&db).await;
+    let body = json!({"docids": ["_design/dd1"]});
+    let resp = post(&app, "/db/_index/_bulk_delete", body).await;
+    assert_eq!(resp.json()["success"][0]["ok"], true);
+    assert_eq!(
+        listed(&app).await,
+        [(json!("_design/dd2"), json!([{"t": "asc"}]))]
+    );
+    assert!(explained_ddoc(&app, json!({"n": 1})).await.is_null());
+    let ddoc = explained_ddoc(&app, json!({"t": 1})).await;
+    assert_eq!(ddoc, "_design/dd2");
+}
+
+#[tokio::test]
+async fn an_index_exists_only_if_its_design_document_is_unchanged() {
+    let db = Arc::new(Database::memory(DB));
+    let app = app_with(db.clone(), &config());
+    for (fields, expected) in [
+        (json!(["n"]), "created"),
+        (json!(["n"]), "exists"),
+        // The definition is stored as sent.
+        (json!([{"n": "asc"}]), "created"),
+        (json!([{"n": "asc"}]), "exists"),
+        (json!(["t"]), "created"),
+    ] {
+        let body = json!({"index": {"fields": fields}, "name": "i", "ddoc": "dd"});
+        let resp = post(&app, "/db/_index", body).await;
+        assert_eq!(resp.json()["result"], expected, "{fields}");
+    }
+    assert_eq!(
+        listed(&app).await,
+        [(json!("_design/dd"), json!([{"t": "asc"}]))]
+    );
+    assert!(explained_ddoc(&app, json!({"n": 1})).await.is_null());
+    let ddoc = explained_ddoc(&app, json!({"t": 1})).await;
+    assert_eq!(ddoc, "_design/dd");
+
+    // The in-memory index alone does not make it exist, nor its absence new.
+    db.delete_index("i").await.unwrap();
+    let body = json!({"index": {"fields": ["t"]}, "name": "i", "ddoc": "dd"});
+    let resp = post(&app, "/db/_index", body).await;
+    assert_eq!(resp.json()["result"], "exists");
+    assert_eq!(db.get_indexes().await.len(), 1);
+}
+
+#[tokio::test]
+async fn memory_only_index_is_listed_next_to_a_stored_one() {
+    let db = Arc::new(Database::memory(DB));
+    let app = repeated_names(&db).await;
+    db.create_index(rouchdb::IndexDefinition {
+        name: "by-x".into(),
+        fields: vec![rouchdb::SortField::Simple("z".into())],
+        ddoc: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(listed(&app).await[2], (json!(null), json!([{"z": "asc"}])));
+}
+
+#[tokio::test]
+async fn restore_builds_indexes_with_repeated_names() {
+    let db = Arc::new(Database::memory(DB));
+    let _ = repeated_names(&db).await;
+    for ddoc in ["dd1", "dd2"] {
+        db.delete_index_in(Some(ddoc), "by-x").await.unwrap();
+    }
+    assert_eq!(rouchdb_server::restore_indexes(&db).await.unwrap(), 2);
+    let ddocs: Vec<_> = db.get_indexes().await.into_iter().map(|i| i.ddoc).collect();
+    assert_eq!(
+        ddocs,
+        [Some("_design/dd1".into()), Some("_design/dd2".to_string())]
+    );
+}

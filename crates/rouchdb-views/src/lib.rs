@@ -152,4 +152,40 @@ mod tests {
             ]
         );
     }
+
+    /// Issue 40: the new database has the document count, the sequence and
+    /// the last change of the old one, so only its id tells them apart.
+    #[tokio::test]
+    async fn view_of_a_destroyed_database_is_rebuilt() {
+        async fn put(db: &MemoryAdapter, ids: [&str; 2]) {
+            for id in ids {
+                let doc = Document {
+                    id: id.into(),
+                    rev: None,
+                    deleted: false,
+                    data: serde_json::json!({"n": 1}),
+                    attachments: HashMap::new(),
+                };
+                db.bulk_docs(vec![doc], BulkDocsOptions::new())
+                    .await
+                    .unwrap();
+            }
+        }
+        async fn ids(engine: &mut ViewEngine, db: &MemoryAdapter) -> Vec<String> {
+            let opts = rouchdb_query::ViewQueryOptions::new();
+            let result = engine.query(db, "app", "by_n", None, opts).await.unwrap();
+            result.rows.into_iter().map(|r| r.id.unwrap()).collect()
+        }
+
+        let db = MemoryAdapter::new("test");
+        let mut engine = ViewEngine::new();
+        engine.register_map("app", "by_n", |doc| {
+            vec![(doc["n"].clone(), serde_json::Value::Null)]
+        });
+        put(&db, ["a", "z"]).await;
+        assert_eq!(ids(&mut engine, &db).await, ["a", "z"]);
+        db.destroy().await.unwrap();
+        put(&db, ["b", "z"]).await;
+        assert_eq!(ids(&mut engine, &db).await, ["b", "z"]);
+    }
 }

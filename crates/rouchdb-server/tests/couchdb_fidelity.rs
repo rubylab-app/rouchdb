@@ -798,6 +798,21 @@ fn outcome(status: u16, body: &Value) -> Value {
         Value::Object(o) if o.contains_key("error") => {
             json!({"error": o["error"], "reason": o["reason"]})
         }
+        // `POST /_index` with a design document and a name.
+        Value::Object(o) if o.contains_key("result") => {
+            json!({"result": o["result"], "id": o["id"], "name": o["name"]})
+        }
+        Value::Object(o) if o.contains_key("indexes") => {
+            let index = |i: &Value| json!([i["ddoc"], i["name"], i["type"], i["def"]["fields"]]);
+            json!(
+                o["indexes"]
+                    .as_array()
+                    .map(|all| all.iter().map(index).collect::<Vec<_>>())
+            )
+        }
+        Value::Object(o) if o.contains_key("index") => {
+            json!([o["index"]["ddoc"], o["index"]["name"]])
+        }
         Value::Object(o) if o.contains_key("docs") => {
             json!({"docs": o["docs"].as_array().map(|d| d.iter().map(|d| d["_id"].clone()).collect::<Vec<_>>())})
         }
@@ -848,6 +863,14 @@ async fn couchdb_differential() {
         {"_id": "mi", "g": 1},
     ]});
     let find = |selector: Value| probe(Method::POST, "/_find", Some(json!({"selector": selector})));
+    let index = |ddoc: &str, fields: Value| {
+        let body = json!({"index": {"fields": fields}, "name": "by-x", "ddoc": ddoc});
+        probe(Method::POST, "/_index", Some(body))
+    };
+    let explain = |selector: Value| {
+        let body = json!({"selector": selector});
+        probe(Method::POST, "/_explain", Some(body))
+    };
     let mut probes = vec![
         probe(Method::POST, "/_bulk_docs", Some(docs)),
         probe(Method::GET, "/_changes?limit=1", None),
@@ -943,6 +966,30 @@ async fn couchdb_differential() {
         probe(Method::GET, "%2F", None),
         probe(Method::PUT, "/", None),
         probe(Method::POST, "/", Some(json!({"_id": "posted"}))),
+        // An index is identified by its design document and its name.
+        index("dd1", json!(["n"])),
+        index("dd2", json!(["t"])),
+        index("dd1", json!(["n"])),
+        index("_design/dd1", json!(["n"])),
+        probe(Method::GET, "/_index", None),
+        explain(json!({"n": 1})),
+        explain(json!({"t": 1})),
+        // The definition is compared as sent, and replaced.
+        index("dd1", json!([{"n": "asc"}])),
+        index("dd1", json!([{"n": "asc"}])),
+        index("dd1", json!(["z"])),
+        probe(Method::GET, "/_index", None),
+        explain(json!({"n": 1})),
+        explain(json!({"z": 1})),
+        probe(Method::DELETE, "/_index/dd2/json/by-x", None),
+        probe(Method::DELETE, "/_index/dd2/json/by-x", None),
+        probe(Method::GET, "/_index", None),
+        probe(
+            Method::POST,
+            "/_index/_bulk_delete",
+            Some(json!({"docids": ["_design/dd1"]})),
+        ),
+        probe(Method::GET, "/_index", None),
         // A document delete without an id does not delete the database.
         probe(Method::DELETE, "?rev=1-abc", None),
         probe(Method::DELETE, "/?rev=1-abc", None),

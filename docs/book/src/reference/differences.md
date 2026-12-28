@@ -47,6 +47,22 @@ Pinned by `accepted_divergence_all_docs_offset_is_the_skip` (memory and
 redb, `adapter_conformance.rs`) and `offset_is_the_global_position_on_couchdb`
 (CouchDB, `all_docs.rs`). Views (`query_view`) report CouchDB's offset.
 
+## Mango index names
+
+An index is identified by its design document and its name, as in CouchDB, but
+the design document of an index created without one differs. CouchDB generates
+one from a hash of the definition, so two unnamed-`ddoc` indexes with the same
+name and other fields coexist. The Rust API keeps such indexes without a design
+document, and `rouchdb-server` uses the index name as the design document; in
+both the second definition replaces the first. Pass a `ddoc` to keep both.
+
+The Rust API compares the fields of a local index, so `"a"` and `{"a": "asc"}`
+are the same definition. `rouchdb-server` and CouchDB compare the definition as
+it was sent, and answer `"created"`.
+
+`rouchdb-server` reads the indexes stored in design documents when it starts;
+one that is replicated, or edited directly, later is used after a restart.
+
 ## Numbers
 
 By default, numbers are `serde_json` numbers: integers that fit `i64` or

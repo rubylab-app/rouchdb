@@ -12,8 +12,8 @@ use std::future::Future;
 
 use common::unique_remote_db;
 use rouchdb::{
-    BulkDocsOptions, Database, Document, FindOptions, IndexDefinition, ReduceFn, SortField,
-    ViewQueryOptions, query_view,
+    BulkDocsOptions, Database, Document, FindOptions, IndexDefinition, ReduceFn, RouchError,
+    SortField, ViewQueryOptions, query_view,
 };
 use serde_json::{Value, json};
 
@@ -1422,6 +1422,52 @@ async fn views_match_couchdb() {
         }
 
         assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires CouchDB"]
+async fn http_database_deletes_indexes_by_design_document() {
+    with_couch_db("remote_indexes", |url| async move {
+        let remote = Database::http(&url);
+        for (ddoc, field) in [("dd1", "n"), ("_design/dd2", "t"), ("dd3", "z")] {
+            let created = remote
+                .create_index(IndexDefinition {
+                    name: "by-x".into(),
+                    fields: vec![SortField::Simple(field.into())],
+                    ddoc: Some(ddoc.into()),
+                })
+                .await
+                .unwrap();
+            assert_eq!(created.result, "created");
+        }
+        let ddocs = || async {
+            let indexes = remote.get_indexes().await;
+            indexes
+                .into_iter()
+                .map(|i| i.ddoc.unwrap())
+                .collect::<Vec<_>>()
+        };
+
+        let error = remote.delete_index("by-x").await.unwrap_err();
+        assert!(matches!(error, RouchError::BadRequest(_)), "{error:?}");
+        for missing in [None, Some("nope")] {
+            let error = remote.delete_index_in(missing, "by-x").await.unwrap_err();
+            assert!(matches!(error, RouchError::NotFound(_)), "{error:?}");
+        }
+        assert_eq!(ddocs().await.len(), 3);
+
+        remote.delete_index_in(Some("dd1"), "by-x").await.unwrap();
+        remote
+            .delete_index_in(Some("_design/dd3"), "by-x")
+            .await
+            .unwrap();
+        assert_eq!(ddocs().await, ["_design/dd2"]);
+        remote.delete_index("by-x").await.unwrap();
+        assert!(ddocs().await.is_empty());
+        let error = remote.delete_index("by-x").await.unwrap_err();
+        assert!(matches!(error, RouchError::NotFound(_)), "{error:?}");
     })
     .await;
 }
