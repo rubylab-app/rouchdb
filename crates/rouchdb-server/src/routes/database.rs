@@ -1,5 +1,5 @@
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use rouchdb_core::error::RouchError;
@@ -72,10 +72,21 @@ pub async fn put_db(
 ///
 /// The server keeps serving the same storage, so a restart brings the (empty)
 /// database back.
+///
+/// With `?rev` it is a 400, as in CouchDB: such a request usually comes from
+/// a document delete whose id is empty.
 pub async fn delete_db(
     State(state): State<AppState>,
     Path(db): Path<String>,
+    Query(query): Query<Vec<(String, String)>>,
 ) -> Result<Json<serde_json::Value>, AppError> {
+    if query.iter().any(|(name, _)| name == "rev") {
+        return Err(AppError(RouchError::BadRequest(
+            "You tried to DELETE a database with a ?=rev parameter. Did you mean to DELETE a \
+             document instead?"
+                .into(),
+        )));
+    }
     state.check_db(&db)?;
     // Mark it deleted first so no new request writes into it while it is
     // being destroyed; if destroying fails, nothing was removed.
