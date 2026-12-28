@@ -192,6 +192,40 @@ jobs:
             exit 1
           fi
 
+  # A third-party client: PouchDB's own requests and its reading of our
+  # answers. `cargo test` does not need Node; only this job does.
+  pouchdb:
+    name: PouchDB client tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install pinned toolchain
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: crates/rouchdb-server/tests/pouchdb/package-lock.json
+
+      - name: Build the server
+        run: cargo build -p rouchdb-server --locked
+
+      # No package of the lockfile has an install script.
+      - name: Install PouchDB
+        working-directory: crates/rouchdb-server/tests/pouchdb
+        run: npm ci --ignore-scripts
+
+      - name: Run the PouchDB tests
+        working-directory: crates/rouchdb-server/tests/pouchdb
+        env:
+          ROUCHDB_SERVER_BIN: ${{ github.workspace }}/target/debug/rouchdb-server
+        run: node --test
+
   bench:
     name: Benchmarks (build + smoke run)
     runs-on: ubuntu-latest

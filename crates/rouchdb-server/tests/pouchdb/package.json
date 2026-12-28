@@ -1,0 +1,19 @@
+{
+  "name": "rouchdb-server-pouchdb-tests",
+  "private": true,
+  "description": "Runs a real PouchDB client against rouchdb-server",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test"
+  },
+  "devDependencies": {
+    "pouchdb-adapter-http": "9.0.0",
+    "pouchdb-adapter-memory": "9.0.0",
+    "pouchdb-core": "9.0.0",
+    "pouchdb-find": "9.0.0",
+    "pouchdb-replication": "9.0.0"
+  }
+}

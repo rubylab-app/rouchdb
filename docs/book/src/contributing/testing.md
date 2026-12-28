@@ -1,6 +1,6 @@
 # Testing
 
-RouchDB has **unit tests** inside each crate, **integration tests** of the `Database` API that run on the local backends (memory and redb), and **CouchDB tests** that need a running CouchDB instance.
+RouchDB has **unit tests** inside each crate, **integration tests** of the `Database` API that run on the local backends (memory and redb), **CouchDB tests** that need a running CouchDB instance, and **PouchDB client tests** that need Node.
 
 ## Unit Tests
 
@@ -93,6 +93,23 @@ The name is what the scripts filter on, so no script has to parse the source:
 - `scripts/test-blocked.sh` runs only them and fails if any of them passes. CI runs it as a non-blocking step, so a fix that forgets to unblock its test shows up.
 
 Run one explicitly with `cargo test -p rouchdb --test parity_core blocked_on_f03 -- --ignored`, and remove both the marker and the name prefix in the PR that fixes the bug. `#[ignore]` takes one of these two reasons only; CI rejects a bare `#[ignore]` or any other reason.
+
+## PouchDB Client Tests
+
+`crates/rouchdb-server/tests/pouchdb/` runs a real PouchDB 9 client against the `rouchdb-server` binary, with Node's own test runner. `cargo test` does not run it. It needs Node 22 or newer (CI uses 24):
+
+```bash
+cargo build -p rouchdb-server
+cd crates/rouchdb-server/tests/pouchdb
+npm ci --ignore-scripts
+node --test
+```
+
+`ROUCHDB_SERVER_BIN` selects another server binary than `target/debug/rouchdb-server`. Run one scenario with `node --test --test-name-pattern=replication`.
+
+Each scenario starts its own server, with a temporary redb file and a port the system picks. `startServer` in `server.mjs` stops it and removes the file, also when the test fails, and fails the test if the server crashed or panicked.
+
+Add a scenario when the behavior depends on what the client sends or expects: how it builds URLs, which fields of an answer it uses, or a sequence of requests such as a replication. A case about a single endpoint belongs in the Rust tests of `rouchdb-server`. Check the state of the server as well as the result of the promise (PouchDB's `destroy()` also resolves on a 404), and wait for events instead of sleeping. If a scenario finds a bug in the server, do not weaken its assertion: fix the bug or open an issue.
 
 ## Writing New Unit Tests
 
@@ -313,6 +330,7 @@ GitHub Actions (`.github/workflows/ci.yml`) runs these jobs on every pull reques
 | Check & Lint | `cargo fmt --check`, every `#[ignore]` has a known reason, `cargo clippy --all-targets -D warnings`, and the TLS feature combinations |
 | Tests | `cargo test --workspace --no-fail-fast` (including the README examples as doctests) |
 | CouchDB integration tests | `scripts/test-couchdb.sh` against a `couchdb:3.5.1` service container (account lockout off), the non-blocking `scripts/test-blocked.sh` xfail check, and a check that no database was left behind |
+| PouchDB client tests | A PouchDB client on Node against `rouchdb-server` (see [above](#pouchdb-client-tests)) |
 | Benchmarks (build + smoke run) | `cargo bench --no-run`, then every benchmark once in criterion's `--test` mode on 1000 documents |
 | MSRV (1.88) | `cargo check --all-targets --all-features` on Rust 1.88 |
 | Clippy on stable/beta | Non-blocking early warning about lints from newer toolchains |
