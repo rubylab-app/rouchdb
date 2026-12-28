@@ -134,6 +134,7 @@ if result.ok {
 | `ok` | `bool` | `true` si no hubo errores |
 | `docs_read` | `u64` | Cambios procesados |
 | `docs_written` | `u64` | Documentos escritos en el destino |
+| `doc_write_failures` | `u64` | Documentos que el destino no guardo, incluidos los que rechazo |
 | `errors` | `Vec<String>` | Errores individuales por documento |
 | `last_seq` | `Seq` | Ultima secuencia alcanzada |
 
@@ -184,8 +185,11 @@ let (result, mut rx) = local.replicate_to_with_events(
 while let Ok(event) = rx.try_recv() {
     match event {
         ReplicationEvent::Active => println!("Replicacion iniciada"),
-        ReplicationEvent::Change { docs_read, .. } => {
-            println!("Progreso: {} docs leidos", docs_read);
+        ReplicationEvent::Change { docs_read, docs_written, .. } => {
+            println!("Progreso: {} leidos, {} escritos", docs_read, docs_written);
+        }
+        ReplicationEvent::Denied { id, error, reason, .. } => {
+            println!("{} rechazado ({}): {:?}", id, error, reason);
         }
         ReplicationEvent::Complete(r) => {
             println!("Completado: {} escritos", r.docs_written);
@@ -197,6 +201,17 @@ while let Ok(event) = rx.try_recv() {
     }
 }
 ```
+
+| Evento | Descripcion |
+|--------|-------------|
+| `Active` | La replicacion empezo o, en modo continuo, encontro cambios tras una pausa o un error |
+| `Change { docs_read, docs_written, doc_write_failures, last_seq }` | Se escribio un lote. Los contadores son totales desde el inicio de la replicacion |
+| `Denied { id, error, reason }` | El destino rechazo un documento definitivamente (`forbidden` o `unauthorized`). La replicacion continua |
+| `CaughtUp { last_seq }` | Modo continuo: se procesaron todos los cambios hasta `last_seq`. Llega antes de `Paused` |
+| `Paused` | Modo continuo: esperando cambios. Llega una sola vez, no en cada sondeo |
+| `Complete(ReplicationResult)` | La replicacion termino. Llega una sola vez, al final, tambien en modo continuo |
+| `Error(String)` | Un fallo detuvo la pasada. Con `retry` se reintenta; sin el, sigue un `Complete` con `ok: false` |
+| `Warning(String)` | Una condicion que no detuvo la replicacion |
 
 ## Replicacion continua (live)
 
@@ -216,11 +231,14 @@ let (mut rx, handle) = local.replicate_to_live(&remote, ReplicationOptions {
 tokio::spawn(async move {
     while let Some(event) = rx.recv().await {
         match event {
-            ReplicationEvent::Complete(r) => {
-                println!("Lote completado: {} docs escritos", r.docs_written);
+            ReplicationEvent::Change { docs_written, .. } => {
+                println!("{} docs escritos hasta ahora", docs_written);
             }
-            ReplicationEvent::Paused => {
-                println!("Actualizado, esperando nuevos cambios...");
+            ReplicationEvent::CaughtUp { last_seq, .. } => {
+                println!("Actualizado en {}, esperando nuevos cambios...", last_seq);
+            }
+            ReplicationEvent::Complete(r) => {
+                println!("Detenida: {} docs escritos en total", r.docs_written);
             }
             _ => {}
         }
@@ -238,7 +256,7 @@ El `ReplicationHandle` controla la replicacion:
 Que deja una cancelacion:
 
 - El lote en curso se abandona. El checkpoint se escribe despues de los documentos de cada lote, asi que una nueva replicacion continua desde el ultimo lote terminado y no pierde nada.
-- El ultimo evento es siempre un unico `Complete`. Su resultado cubre la pasada actual (o si no, la ultima) y cuenta los lotes terminados; el destino puede tener ademas documentos del lote abandonado. Si la replicacion estaba reintentando tras un error, `ok` es `false` y `errors` lo incluye.
+- El ultimo evento es siempre un unico `Complete`. Sus contadores son totales de toda la replicacion, hasta el ultimo lote terminado, mientras que `ok`, `errors` y `last_seq` describen la ultima pasada; el destino puede tener ademas documentos del lote abandonado. Si la replicacion estaba reintentando tras un error, `ok` es `false` y `errors` lo incluye.
 - Una escritura que un destino **redb** ya habia empezado se confirma igualmente, quiza poco despues de `Complete`, y el archivo sigue abierto hasta entonces.
 
 **Lee los eventos del receptor o descartalo.** El canal guarda 64 eventos: mientras esta lleno, la replicacion se detiene hasta que leas alguno. Descartar el receptor no detiene la replicacion, solo descarta los eventos.

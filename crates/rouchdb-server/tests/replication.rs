@@ -945,3 +945,58 @@ async fn cancel_does_not_wait_for_a_server_that_does_not_answer() {
     );
     gate.open();
 }
+
+/// Live replication from a server, which is polled.
+#[tokio::test]
+async fn live_events_from_a_server() {
+    let server_db = Arc::new(Database::memory(DB));
+    for id in ["a", "b", "c"] {
+        server_db.put(id, json!({})).await.unwrap();
+    }
+    let addr = serve(app_with(server_db.clone(), &config())).await;
+    let remote = Database::http(&format!("http://{addr}/{DB}"));
+    let local = Database::memory("local");
+    let (mut rx, handle) = remote.replicate_to_live(
+        &local,
+        ReplicationOptions {
+            live: true,
+            poll_interval: std::time::Duration::from_millis(20),
+            ..Default::default()
+        },
+    );
+    let mut next = async || {
+        tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("no event")
+            .expect("the replication ended")
+    };
+    for total in [3, 4] {
+        assert!(matches!(next().await, ReplicationEvent::Active));
+        let change = next().await;
+        assert!(
+            matches!(
+                change,
+                ReplicationEvent::Change { docs_read, docs_written, doc_write_failures: 0, .. }
+                    if docs_read == total && docs_written == total
+            ),
+            "{change:?}"
+        );
+        let caught_up = next().await;
+        assert!(
+            matches!(&caught_up, ReplicationEvent::CaughtUp { last_seq, .. } if last_seq.as_num() == total),
+            "{caught_up:?}"
+        );
+        assert!(matches!(next().await, ReplicationEvent::Paused));
+        // Several idle polls; the next event is for the next document.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        if total == 3 {
+            server_db.put("d", json!({})).await.unwrap();
+        }
+    }
+    handle.cancel();
+    let complete = next().await;
+    assert!(
+        matches!(&complete, ReplicationEvent::Complete(r) if r.ok && r.docs_written == 4),
+        "{complete:?}"
+    );
+}
