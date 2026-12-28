@@ -35,7 +35,7 @@ pub async fn put_design(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, AppError> {
-    state.check_db(&db)?;
+    let _open = state.open_db(&db).await?;
     let mut obj = super::json_object_body(&body)?;
 
     // Parse the body as a design document (which keeps every member),
@@ -82,7 +82,7 @@ pub async fn delete_design(
     Query(query): Query<DesignDeleteQuery>,
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    state.check_db(&db)?;
+    let _open = state.open_db(&db).await?;
 
     // Without any revision CouchDB reports a conflict.
     let rev = resolve_rev(query.rev, None, &headers)?

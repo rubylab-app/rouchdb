@@ -119,7 +119,7 @@ pub async fn get_doc(
     Query(query): Query<GetDocQuery>,
     headers: HeaderMap,
 ) -> Result<Response, AppError> {
-    state.check_db(&db)?;
+    let _open = state.open_db(&db).await?;
 
     if let Some(open_revs) = query.open_revs.as_deref() {
         return Ok(get_open_revs(&state, &docid, open_revs, &query)
@@ -229,7 +229,7 @@ pub async fn put_doc(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, AppError> {
-    state.check_db(&db)?;
+    let _open = state.open_db(&db).await?;
     let mut body = serde_json::Value::Object(super::json_object_body(&body)?);
 
     // Honor a `_deleted: true` body (CouchDB delete-via-PUT).
@@ -295,7 +295,7 @@ pub async fn delete_doc(
     Query(query): Query<DeleteDocQuery>,
     headers: HeaderMap,
 ) -> Result<Response, AppError> {
-    state.check_db(&db)?;
+    let _open = state.open_db(&db).await?;
 
     // Without any revision CouchDB reports a conflict.
     let rev = resolve_rev(query.rev, None, &headers)?.ok_or(AppError(RouchError::Conflict))?;

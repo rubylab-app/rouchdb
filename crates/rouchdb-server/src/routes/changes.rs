@@ -301,7 +301,13 @@ async fn pending(state: &AppState, opts: &ChangesOptions, batch: &ChangesRespons
     }
 }
 
-async fn changes_response(state: AppState, req: ChangesRequest) -> Result<Response, AppError> {
+/// Answer a changes request that started on database `generation`, which the
+/// caller keeps open.
+async fn changes_response(
+    state: AppState,
+    generation: u64,
+    req: ChangesRequest,
+) -> Result<Response, AppError> {
     // Subscribe before the first query so a write racing with it still
     // wakes the feed up.
     let writes = state.writes.subscribe();
@@ -319,7 +325,7 @@ async fn changes_response(state: AppState, req: ChangesRequest) -> Result<Respon
         "application/json"
     };
     let (tx, rx) = mpsc::channel::<Bytes>(16);
-    tokio::spawn(run_feed(state, req, first, writes, tx));
+    tokio::spawn(run_feed(state, generation, req, first, writes, tx));
 
     let stream = futures_util::stream::unfold(rx, |mut rx| async move {
         rx.recv()
@@ -347,9 +353,13 @@ fn encode_change(feed: Feed, change: &ChangeEvent) -> Bytes {
 }
 
 /// Drive a longpoll / continuous / eventsource feed until it ends (timeout,
-/// limit, a longpoll result) or the client goes away.
+/// limit, a longpoll result, the database is deleted) or the client goes away.
+///
+/// The database is only kept open for each query, so a feed does not delay a
+/// `DELETE /{db}`.
 async fn run_feed(
     state: AppState,
+    generation: u64,
     mut req: ChangesRequest,
     first: ChangesResponse,
     mut writes: watch::Receiver<u64>,
@@ -369,7 +379,10 @@ async fn run_feed(
             if !batch.results.is_empty() {
                 let mut opts = req.opts.clone();
                 opts.limit = remaining;
-                let pending = pending(&state, &opts, &batch).await;
+                let pending = match state.reopen_db(generation).await {
+                    Some(_open) => pending(&state, &opts, &batch).await,
+                    None => 0,
+                };
                 let body = normal_body(&batch.results, &batch.last_seq, pending);
                 let _ = tx.send(Bytes::from(body.to_string())).await;
                 return;
@@ -434,21 +447,23 @@ async fn run_feed(
         }
 
         writes.borrow_and_update();
-        // A deleted database ends the feed.
-        if !state.db_exists() {
+        // A deleted database ends the feed, also if there is a new one:
+        // `since` means nothing there.
+        let Some(open) = state.reopen_db(generation).await else {
             if feed == Feed::Longpoll {
                 let body = normal_body(&[], &req.opts.since, 0);
                 let _ = tx.send(Bytes::from(body.to_string())).await;
                 return;
             }
             break;
-        }
+        };
         let mut opts = req.opts.clone();
         opts.limit = remaining;
         batch = match fetch(&state, &opts, req.design_only).await {
             Ok(batch) => batch,
             Err(_) => break,
         };
+        drop(open);
     }
 
     finish(feed, &req.opts.since, &tx).await;
@@ -468,7 +483,7 @@ pub async fn notify_writes(State(state): State<AppState>, req: Request, next: Ne
     let may_write = !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
     let response = next.run(req).await;
     if may_write && response.status().is_success() {
-        state.writes.send_modify(|n| *n = n.wrapping_add(1));
+        state.notify_feeds();
     }
     response
 }
@@ -479,9 +494,9 @@ pub async fn get_changes(
     Path(db): Path<String>,
     Query(query): Query<ChangesQuery>,
 ) -> Result<Response, AppError> {
-    state.check_db(&db)?;
+    let open = state.open_db(&db).await?;
     let req = parse_request(&state, query, None).await?;
-    changes_response(state, req).await
+    changes_response(state, open.generation, req).await
 }
 
 /// POST /{db}/_changes — get the changes feed with body params.
@@ -491,7 +506,7 @@ pub async fn post_changes(
     Query(query): Query<ChangesQuery>,
     JsonBody(body): JsonBody<serde_json::Value>,
 ) -> Result<Response, AppError> {
-    state.check_db(&db)?;
+    let open = state.open_db(&db).await?;
     let req = parse_request(&state, query, Some(&body)).await?;
-    changes_response(state, req).await
+    changes_response(state, open.generation, req).await
 }

@@ -49,7 +49,7 @@ pub async fn get_attachment(
     Path((db, docid, attname)): Path<(String, String, String)>,
     Query(query): Query<AttachmentQuery>,
 ) -> Result<Response, AppError> {
-    state.check_db(&db)?;
+    let _open = state.open_db(&db).await?;
     check_rev_format(query.rev.as_deref())?;
 
     // Resolve the revision once (the requested one, or the winner) and read
@@ -116,7 +116,7 @@ pub async fn put_attachment(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, AppError> {
-    state.check_db(&db)?;
+    let _open = state.open_db(&db).await?;
 
     let content_type = headers
         .get("content-type")
@@ -186,7 +186,7 @@ pub async fn delete_attachment(
     Query(query): Query<AttachmentQuery>,
     headers: HeaderMap,
 ) -> Result<Response, AppError> {
-    state.check_db(&db)?;
+    let _open = state.open_db(&db).await?;
 
     // Without any revision CouchDB reports a conflict.
     let rev = resolve_rev(query.rev, None, &headers)?.ok_or(AppError(RouchError::Conflict))?;

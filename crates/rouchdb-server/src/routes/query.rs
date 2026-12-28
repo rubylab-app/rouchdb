@@ -35,7 +35,7 @@ pub async fn find(
     Path(db): Path<String>,
     JsonBody(mut body): JsonBody<serde_json::Value>,
 ) -> Result<Response, AppError> {
-    state.check_db(&db)?;
+    let _open = state.open_db(&db).await?;
     if body.get("selector").is_none() {
         return Err(AppError(RouchError::BadRequest(
             "Missing required key: selector".into(),
@@ -276,7 +276,7 @@ pub async fn create_index(
     Path(db): Path<String>,
     JsonBody(body): JsonBody<CreateIndexBody>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), AppError> {
-    state.check_db(&db)?;
+    let _open = state.open_db(&db).await?;
 
     let fields = body.index.fields;
     if fields.is_empty() || !fields.iter().all(valid_field) {
@@ -326,7 +326,7 @@ pub async fn get_indexes(
     State(state): State<AppState>,
     Path(db): Path<String>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    state.check_db(&db)?;
+    let _open = state.open_db(&db).await?;
 
     // Always include the special _all_docs index
     let mut all_indexes = vec![serde_json::json!({
@@ -377,7 +377,7 @@ pub async fn delete_index(
     State(state): State<AppState>,
     Path((db, ddoc, itype, name)): Path<(String, String, String, String)>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    state.check_db(&db)?;
+    let _open = state.open_db(&db).await?;
     if itype != "json" {
         return Err(missing());
     }
@@ -420,7 +420,7 @@ pub async fn bulk_delete_indexes(
     Path(db): Path<String>,
     JsonBody(body): JsonBody<BulkDeleteIndexBody>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    state.check_db(&db)?;
+    let _open = state.open_db(&db).await?;
 
     let mut success = Vec::new();
     let mut fail = Vec::new();
@@ -468,7 +468,7 @@ pub async fn explain(
     Path(db): Path<String>,
     JsonBody(opts): JsonBody<FindOptions>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    state.check_db(&db)?;
+    let _open = state.open_db(&db).await?;
     let response = state.db.explain(opts).await;
     Ok(Json(serde_json::to_value(&response).unwrap()))
 }

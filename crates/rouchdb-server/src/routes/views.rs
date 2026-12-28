@@ -35,7 +35,7 @@ pub async fn get_view(
     Path((db, ddoc, view)): Path<(String, String, String)>,
     Query(_query): Query<ViewQuery>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    state.check_db(&db)?;
+    let _open = state.open_db(&db).await?;
 
     let design = state.db.get_design(&ddoc).await?;
     if !design.views.contains_key(&view) {
@@ -56,7 +56,7 @@ pub async fn post_view(
     Path((db, ddoc, view)): Path<(String, String, String)>,
     JsonBody(_body): JsonBody<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    state.check_db(&db)?;
+    let _open = state.open_db(&db).await?;
 
     let design = state.db.get_design(&ddoc).await?;
     if !design.views.contains_key(&view) {
@@ -76,7 +76,7 @@ pub async fn get_design_info(
     State(state): State<AppState>,
     Path((db, ddoc)): Path<(String, String)>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    state.check_db(&db)?;
+    let _open = state.open_db(&db).await?;
 
     // Verify the design doc exists
     let design = state.db.get_design(&ddoc).await?;

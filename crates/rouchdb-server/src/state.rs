@@ -1,11 +1,28 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use rouchdb::Database;
 use rouchdb_core::error::RouchError;
+use tokio::sync::{OwnedRwLockReadGuard, RwLock};
 
 use crate::auth::Auth;
 use crate::error::AppError;
+use crate::tasks::ActiveTasks;
+
+/// Whether the served database exists, and which one it is.
+///
+/// Requests hold its read lock while they use the database (see
+/// [`AppState::open_db`]), and `PUT /{db}` and `DELETE /{db}` change it under
+/// the write lock, so a request never sees two databases.
+pub struct Lifecycle {
+    /// True from startup until a `DELETE /{db}`, and again after a
+    /// `PUT /{db}`.
+    pub exists: bool,
+    /// Changes on every successful `DELETE /{db}`.
+    pub generation: u64,
+}
+
+/// Permission to use the database: it is not deleted while this is held.
+pub type OpenDb = OwnedRwLockReadGuard<Lifecycle>;
 
 /// Shared application state for all route handlers.
 #[derive(Clone)]
@@ -17,9 +34,10 @@ pub struct AppState {
     /// Bumped after every request that may have written, to wake up
     /// longpoll / continuous `_changes` feeds.
     pub writes: Arc<tokio::sync::watch::Sender<u64>>,
-    /// Set by `DELETE /{db}` and cleared by `PUT /{db}`: while set, the
-    /// database does not exist and every database route answers 404.
-    pub deleted: Arc<AtomicBool>,
+    /// Only covers requests: code that uses the same [`Database`] directly
+    /// is not kept apart from a `DELETE /{db}`.
+    pub lifecycle: Arc<RwLock<Lifecycle>>,
+    pub(crate) tasks: ActiveTasks,
 }
 
 impl AppState {
@@ -29,20 +47,12 @@ impl AppState {
             db_name,
             auth,
             writes: Arc::new(tokio::sync::watch::Sender::new(0)),
-            deleted: Arc::new(AtomicBool::new(false)),
+            lifecycle: Arc::new(RwLock::new(Lifecycle {
+                exists: true,
+                generation: 0,
+            })),
+            tasks: ActiveTasks::default(),
         }
-    }
-
-    /// Whether the served database currently exists (it does from startup
-    /// until a `DELETE /{db}`, and again after a `PUT /{db}`).
-    pub fn db_exists(&self) -> bool {
-        !self.deleted.load(Ordering::SeqCst)
-    }
-
-    /// Mark the database as deleted (`true`) or existing (`false`) and return
-    /// the previous state.
-    pub(crate) fn set_deleted(&self, deleted: bool) -> bool {
-        self.deleted.swap(deleted, Ordering::SeqCst)
     }
 
     /// The uuid reported by `GET /` and `GET /{db}`: 32 hex digits (like
@@ -63,15 +73,58 @@ impl AppState {
 
     /// Check that `db` names the served database and that it exists, as the
     /// first step of every database-level route.
-    pub fn check_db(&self, db: &str) -> Result<(), AppError> {
-        if db != self.db_name || !self.db_exists() {
+    ///
+    /// Keep the guard until the request has finished using the database
+    /// (`let _open = ...`), and take only one per request: the lock is fair,
+    /// so a second one would wait forever behind a `DELETE /{db}` that waits
+    /// for the first.
+    pub async fn open_db(&self, db: &str) -> Result<OpenDb, AppError> {
+        if db != self.db_name {
             return Err(db_not_found());
         }
-        Ok(())
+        let lifecycle = self.lifecycle.clone().read_owned().await;
+        if !lifecycle.exists {
+            return Err(db_not_found());
+        }
+        Ok(lifecycle)
+    }
+
+    /// Like [`open_db`](Self::open_db), for work that lets the database go
+    /// while it waits: `None` if it was deleted, even if there is a new one.
+    pub(crate) async fn reopen_db(&self, generation: u64) -> Option<OpenDb> {
+        let lifecycle = self.lifecycle.clone().read_owned().await;
+        (lifecycle.exists && lifecycle.generation == generation).then_some(lifecycle)
+    }
+
+    /// Wake up the feeds that wait for a write.
+    pub(crate) fn notify_feeds(&self) {
+        self.writes.send_modify(|n| *n = n.wrapping_add(1));
     }
 }
 
 /// CouchDB's answer for a database that does not exist.
 pub fn db_not_found() -> AppError {
     AppError(RouchError::NotFound("Database does not exist.".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn reopen_db_tells_a_recreated_database_apart() {
+        let state = AppState::new(Arc::new(Database::memory("db")), "db".into(), None);
+        let generation = state.open_db("db").await.ok().unwrap().generation;
+        assert!(state.reopen_db(generation).await.is_some());
+        *state.lifecycle.write().await = Lifecycle {
+            exists: false,
+            generation: generation + 1,
+        };
+        assert!(state.open_db("db").await.is_err());
+        assert!(state.reopen_db(generation).await.is_none());
+        assert!(state.reopen_db(generation + 1).await.is_none());
+        state.lifecycle.write().await.exists = true;
+        assert!(state.reopen_db(generation).await.is_none());
+        assert!(state.reopen_db(generation + 1).await.is_some());
+    }
 }

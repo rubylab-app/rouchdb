@@ -55,7 +55,7 @@ pub async fn bulk_docs(
     Path(db): Path<String>,
     JsonBody(body): JsonBody<BulkDocsBody>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), AppError> {
-    state.check_db(&db)?;
+    let _open = state.open_db(&db).await?;
 
     let mut docs = Vec::with_capacity(body.docs.len());
     for json in body.docs {

@@ -4,6 +4,7 @@ pub mod extract;
 pub mod host;
 pub mod routes;
 pub mod state;
+mod tasks;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -216,6 +217,10 @@ async fn nosniff(mut response: Response) -> Response {
 /// Build the Axum router with all routes and middleware.
 ///
 /// It does not call [`ServerConfig::validate`]; [`start_server`] does.
+///
+/// `DELETE /{db}` waits for the requests that are using the database, but not
+/// for code that uses `db` directly: a write made that way during a delete
+/// can end up in the database that the next `PUT /{db}` creates.
 pub fn build_router(db: Arc<Database>, config: &ServerConfig) -> Router {
     let auth = config.admin.clone().map(|admin| {
         Arc::new(Auth::with_timeout(admin, config.session_timeout).trust_proxy(config.trust_proxy))

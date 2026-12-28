@@ -63,7 +63,7 @@ pub async fn revs_diff(
     Path(db): Path<String>,
     JsonBody(body): JsonBody<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    state.check_db(&db)?;
+    let _open = state.open_db(&db).await?;
     let revs = parse_rev_map(body)?;
     let diff = state.db.adapter().revs_diff(revs).await?;
     Ok(Json(serde_json::to_value(&diff).unwrap()))
@@ -84,7 +84,7 @@ pub async fn bulk_get(
     Query(query): Query<BulkGetQuery>,
     JsonBody(body): JsonBody<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    state.check_db(&db)?;
+    let _open = state.open_db(&db).await?;
     let requested = body
         .get("docs")
         .and_then(|d| d.as_array())
@@ -147,7 +147,7 @@ pub async fn purge(
     Path(db): Path<String>,
     JsonBody(body): JsonBody<serde_json::Value>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), AppError> {
-    state.check_db(&db)?;
+    let _open = state.open_db(&db).await?;
     let req = parse_rev_map(body)?;
     let ids: Vec<String> = req.keys().cloned().collect();
     let mut response = state.db.adapter().purge(req).await?;
