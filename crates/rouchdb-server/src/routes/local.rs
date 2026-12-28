@@ -27,7 +27,7 @@ pub async fn get_local(
     State(state): State<AppState>,
     Path((db, id)): Path<(String, String)>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    state.check_db(&db)?;
+    let _open = state.open_db(&db).await?;
     let stored = match state.db.adapter().get_local(&id).await {
         Ok(doc) => doc,
         Err(RouchError::NotFound(_)) => return Err(missing()),
@@ -64,7 +64,7 @@ pub async fn put_local(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, AppError> {
-    state.check_db(&db)?;
+    let _open = state.open_db(&db).await?;
     let mut obj = super::json_object_body(&body)?;
 
     let body_rev = match obj.remove("_rev") {
@@ -111,7 +111,7 @@ pub async fn delete_local(
     State(state): State<AppState>,
     Path((db, id)): Path<(String, String)>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    state.check_db(&db)?;
+    let _open = state.open_db(&db).await?;
     match state.db.adapter().remove_local(&id).await {
         Ok(()) => Ok(Json(serde_json::json!({
             "ok": true,

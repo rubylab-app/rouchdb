@@ -5,6 +5,11 @@ use rouchdb_core::error::RouchError;
 /// Wrapper around `RouchError` that implements `IntoResponse` for Axum.
 pub struct AppError(pub RouchError);
 
+/// The 500 for a spawned task that panicked.
+pub(crate) fn task_failed(error: tokio::task::JoinError) -> AppError {
+    AppError(RouchError::DatabaseError(format!("task failed: {error}")))
+}
+
 impl From<RouchError> for AppError {
     fn from(err: RouchError) -> Self {
         AppError(err)

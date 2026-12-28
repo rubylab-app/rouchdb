@@ -63,6 +63,15 @@ it was sent, and answer `"created"`.
 `rouchdb-server` reads the indexes stored in design documents when it starts;
 one that is replicated, or edited directly, later is used after a restart.
 
+## Compaction and `_active_tasks` in `rouchdb-server`
+
+`POST /{db}/_compact` answers when the compaction has finished, so that it can
+report an error; CouchDB answers at once and compacts in the background.
+Meanwhile `GET /_active_tasks` lists it and `GET /{db}` says
+`"compact_running": true`. Compactions are the only tasks the server lists, and
+they have no progress fields. A second compaction waits for the first, and is
+listed too; CouchDB does not start it.
+
 ## Numbers
 
 By default, numbers are `serde_json` numbers: integers that fit `i64` or

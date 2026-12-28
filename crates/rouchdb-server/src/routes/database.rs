@@ -6,7 +6,7 @@ use rouchdb_core::error::RouchError;
 use serde_json::json;
 
 use super::set_location;
-use crate::error::AppError;
+use crate::error::{AppError, task_failed};
 use crate::extract::JsonBody;
 use crate::state::{AppState, db_not_found};
 
@@ -15,7 +15,7 @@ pub async fn get_db_info(
     State(state): State<AppState>,
     Path(db): Path<String>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    state.check_db(&db)?;
+    let _open = state.open_db(&db).await?;
 
     let info = state.db.info().await?;
     let uuid = state.uuid().await?;
@@ -25,7 +25,7 @@ pub async fn get_db_info(
         "doc_del_count": info.doc_del_count,
         "update_seq": info.update_seq,
         "purge_seq": info.purge_seq.unwrap_or_default(),
-        "compact_running": false,
+        "compact_running": state.tasks.compact_running(),
         "disk_size": 0,
         "data_size": 0,
         "instance_start_time": "0",
@@ -57,7 +57,10 @@ pub async fn put_db(
             "Cannot create database {db}: single-db mode"
         ))));
     }
-    if !state.set_deleted(false) {
+    // Clients such as PouchDB try to create the database whenever they open
+    // it: do not wait for the running requests just to refuse that.
+    let exists = state.lifecycle.read().await.exists;
+    if exists || std::mem::replace(&mut state.lifecycle.write().await.exists, true) {
         return Err(AppError(RouchError::DatabaseExists(
             "The database could not be created, the file already exists.".into(),
         )));
@@ -69,6 +72,10 @@ pub async fn put_db(
 
 /// DELETE /{db} — delete the database: its data is destroyed and every
 /// database route answers 404 until a `PUT /{db}` creates it again.
+///
+/// It waits for the requests that are using the database, and the ones that
+/// arrive meanwhile wait for it. Once started it finishes even if the client
+/// goes away.
 ///
 /// The server keeps serving the same storage, so a restart brings the (empty)
 /// database back.
@@ -87,16 +94,26 @@ pub async fn delete_db(
                 .into(),
         )));
     }
-    state.check_db(&db)?;
-    // Mark it deleted first so no new request writes into it while it is
-    // being destroyed; if destroying fails, nothing was removed.
-    if state.set_deleted(true) {
+    if db != state.db_name {
         return Err(db_not_found());
     }
-    if let Err(e) = state.db.destroy().await {
-        state.set_deleted(false);
-        return Err(AppError(e));
-    }
+    tokio::spawn(async move {
+        let mut lifecycle = state.lifecycle.write().await;
+        if !lifecycle.exists {
+            return Err(db_not_found());
+        }
+        // If destroying it fails, the database is still there.
+        state.db.destroy().await?;
+        lifecycle.exists = false;
+        lifecycle.generation += 1;
+        drop(lifecycle);
+        // Here and not in the `notify_writes` middleware, which stops with
+        // the request.
+        state.notify_feeds();
+        Ok(())
+    })
+    .await
+    .map_err(task_failed)??;
     Ok(Json(json!({"ok": true})))
 }
 
@@ -107,7 +124,7 @@ pub async fn post_doc(
     headers: HeaderMap,
     JsonBody(body): JsonBody<serde_json::Value>,
 ) -> Result<Response, AppError> {
-    state.check_db(&db)?;
+    let _open = state.open_db(&db).await?;
 
     let result = state.db.post(body).await?;
     let mut resp = (

@@ -1,6 +1,10 @@
 use axum::Json;
+use axum::extract::State;
 
-/// GET /_active_tasks — list running tasks (stub: no tasks).
-pub async fn get_active_tasks() -> Json<serde_json::Value> {
-    Json(serde_json::json!([]))
+use crate::state::AppState;
+
+/// GET /_active_tasks — list the running compactions, the only long-running
+/// work of the server.
+pub async fn get_active_tasks(State(state): State<AppState>) -> Json<serde_json::Value> {
+    Json(state.tasks.list().into())
 }

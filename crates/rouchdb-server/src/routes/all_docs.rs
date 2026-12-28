@@ -254,7 +254,7 @@ pub async fn get_all_docs(
     Path(db): Path<String>,
     Query(query): Query<AllDocsQuery>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    state.check_db(&db)?;
+    let _open = state.open_db(&db).await?;
     run_all_docs(&state, query, None).await
 }
 
@@ -265,7 +265,7 @@ pub async fn post_all_docs(
     Query(query): Query<AllDocsQuery>,
     JsonBody(body): JsonBody<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    state.check_db(&db)?;
+    let _open = state.open_db(&db).await?;
     let keys = match body.get("keys") {
         None | Some(serde_json::Value::Null) => None,
         Some(serde_json::Value::Array(arr)) => Some(arr.clone()),

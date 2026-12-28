@@ -396,7 +396,7 @@ struct Inner {
     location: String,
     /// Serializes writers before they reach redb (which would otherwise park
     /// one blocking thread per waiting writer).
-    write_lock: Mutex<()>,
+    write_lock: Arc<Mutex<()>>,
     /// Change notifications, sent once a write is committed.
     notices: broadcast::Sender<ChangeNotice>,
 }
@@ -469,7 +469,7 @@ impl RedbAdapter {
                 db,
                 name: name.to_string(),
                 location: location_hash(path.as_ref()),
-                write_lock: Mutex::new(()),
+                write_lock: Default::default(),
                 notices: broadcast::channel(NOTICE_CAPACITY).0,
             }),
             rev_limit: DEFAULT_REV_LIMIT,
@@ -579,14 +579,19 @@ impl RedbAdapter {
     }
 
     /// Like `run`, for operations that write: writers queue on an async
-    /// lock first.
+    /// lock first. The blocking task keeps the lock until it ends, also when
+    /// the caller is dropped, so what is written next lands after it.
     async fn run_write<T, F>(&self, f: F) -> Result<T>
     where
         F: FnOnce(&Inner) -> Result<T> + Send + 'static,
         T: Send + 'static,
     {
-        let _guard = self.inner.write_lock.lock().await;
-        self.run(f).await
+        let guard = self.inner.write_lock.clone().lock_owned().await;
+        self.run(move |inner| {
+            let _guard = guard;
+            f(inner)
+        })
+        .await
     }
 }
 
@@ -1995,6 +2000,34 @@ mod tests {
         let path = dir.path().join("test.redb");
         let adapter = RedbAdapter::open(&path, "test").unwrap();
         (dir, adapter)
+    }
+
+    /// Issue 51: the caller of a write can go away (an HTTP client that
+    /// disconnects) while the write runs on the blocking pool.
+    #[tokio::test]
+    async fn a_cancelled_write_keeps_the_write_lock_until_it_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(RedbAdapter::open(dir.path().join("db.redb"), "test").unwrap());
+        let (started, wait_started) = tokio::sync::oneshot::channel();
+        let (finish, wait_finish) = std::sync::mpsc::channel::<()>();
+        let write = {
+            let db = db.clone();
+            tokio::spawn(async move {
+                db.run_write(move |_| {
+                    started.send(()).unwrap();
+                    wait_finish.recv().unwrap();
+                    Ok(())
+                })
+                .await
+            })
+        };
+        wait_started.await.unwrap();
+        write.abort();
+        assert!(write.await.unwrap_err().is_cancelled());
+        assert!(db.inner.write_lock.try_lock().is_err());
+        finish.send(()).unwrap();
+        // The next write waits for the cancelled one, and then runs.
+        db.destroy().await.unwrap();
     }
 
     #[tokio::test]

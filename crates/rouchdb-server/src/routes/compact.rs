@@ -4,7 +4,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 
 use super::json_required;
-use crate::error::AppError;
+use crate::error::{AppError, task_failed};
 use crate::state::AppState;
 
 /// POST /{db}/_compact — compact the database.
@@ -16,11 +16,19 @@ pub async fn compact(
     Path(db): Path<String>,
     headers: HeaderMap,
 ) -> Result<Response, AppError> {
-    state.check_db(&db)?;
+    let open = state.open_db(&db).await?;
     if let Some(rejection) = json_required(&headers) {
         return Ok(rejection);
     }
 
-    state.db.compact().await?;
+    // In a task of its own, because a compaction does not stop when the
+    // client goes away: until it ends it is listed, and the database open.
+    let task = state.tasks.start_compaction(&db);
+    tokio::spawn(async move {
+        let _guards = (open, task);
+        state.db.compact().await
+    })
+    .await
+    .map_err(task_failed)??;
     Ok((StatusCode::ACCEPTED, Json(serde_json::json!({"ok": true}))).into_response())
 }

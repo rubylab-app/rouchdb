@@ -13,7 +13,7 @@ pub async fn get_security(
     State(state): State<AppState>,
     Path(db): Path<String>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    state.check_db(&db)?;
+    let _open = state.open_db(&db).await?;
 
     let sec = state.db.get_security().await?;
     Ok(Json(serde_json::to_value(&sec).unwrap()))
@@ -25,7 +25,7 @@ pub async fn put_security(
     Path(db): Path<String>,
     JsonBody(raw): JsonBody<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    state.check_db(&db)?;
+    let _open = state.open_db(&db).await?;
 
     // Parse here (instead of via the extractor) so a malformed body yields the
     // standard CouchDB error JSON rather than axum's default rejection. Unknown
