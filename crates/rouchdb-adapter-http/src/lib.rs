@@ -275,6 +275,12 @@ impl Default for HttpAdapterOptions {
 /// has to end before the client's read timeout.
 const MAX_LONGPOLL_TIMEOUT: Duration = Duration::from_secs(25);
 
+/// How long after a long poll starts the changes are read once without
+/// waiting (or half of its `timeout`, if that is less). CouchDB reads the feed
+/// and starts listening for updates at the same time: a write in between is
+/// not noticed until the next one or the timeout.
+const LONGPOLL_RECHECK: Duration = Duration::from_secs(1);
+
 /// The `timeout` of a long poll sent by a client with this read timeout.
 fn longpoll_timeout(read_timeout: Duration) -> Duration {
     (read_timeout / 2).clamp(Duration::from_millis(1), MAX_LONGPOLL_TIMEOUT)
@@ -814,12 +820,19 @@ impl Adapter for HttpAdapter {
             return Ok(ChangesWait::Unsupported);
         };
         self.ensure_setup().await?;
+        let since = format!("since={}", opts.since.to_query_string());
+        let limit_param = "limit=1".to_string();
+        let recheck = self.changes_request(
+            vec![since.clone(), limit_param.clone()],
+            opts.doc_ids.clone(),
+            opts.selector.clone(),
+        );
         // No `heartbeat`: in CouchDB it replaces the timeout, and the
         // request would stay open until a change arrives.
         let params = vec![
             "feed=longpoll".to_string(),
-            format!("since={}", opts.since.to_query_string()),
-            "limit=1".into(),
+            since,
+            limit_param,
             format!("timeout={}", timeout.as_millis()),
         ];
         // CouchDB's timeout starts again after every update of the
@@ -830,12 +843,26 @@ impl Adapter for HttpAdapter {
             // Instead of a shorter one that the client may have.
             .timeout(limit * 2);
         let started = tokio::time::Instant::now();
-        let reply = async {
+        let read = async |request: reqwest::RequestBuilder| {
             let resp = request.send().await.map_err(transport_error)?;
             let resp = self.check_error(resp).await?;
             read_json::<CouchDbChangesResponse>(resp).await
         };
-        match tokio::time::timeout(limit, reply).await {
+        let mut reply = std::pin::pin!(read(request));
+        let pause = LONGPOLL_RECHECK.min(timeout / 2);
+        let reply = match tokio::time::timeout(pause, &mut reply).await {
+            Ok(reply) => Ok(reply),
+            Err(_) => {
+                // If this fails, the long poll still decides.
+                let missed = tokio::time::timeout(pause, read(recheck)).await;
+                if matches!(missed, Ok(Ok(feed)) if !feed.results.is_empty()) {
+                    return Ok(ChangesWait::Changed);
+                }
+                let left = limit.saturating_sub(started.elapsed());
+                tokio::time::timeout(left, reply).await
+            }
+        };
+        match reply {
             Err(_) => Ok(ChangesWait::TimedOut),
             Ok(Err(e)) => Err(e),
             Ok(Ok(feed)) if !feed.results.is_empty() => Ok(ChangesWait::Changed),
@@ -2751,6 +2778,52 @@ mod tests {
         assert_eq!(
             wait(hung_server().await).await.unwrap(),
             ChangesWait::TimedOut
+        );
+    }
+
+    /// CouchDB can miss a write made just after the long poll starts.
+    #[tokio::test]
+    async fn a_change_that_the_long_poll_missed_is_found() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        tokio::spawn(async move {
+            // The long poll is never answered; any other request is.
+            let mut open = Vec::new();
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 8192];
+                let n = socket.read(&mut buf).await.unwrap();
+                let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+                if !request.contains("feed=longpoll") {
+                    let body = r#"{"results":[{"seq":3,"id":"b","changes":[{"rev":"1-x"}]}],"last_seq":3}"#;
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                        body.len()
+                    );
+                    socket.write_all((head + body).as_bytes()).await.unwrap();
+                }
+                seen.lock().unwrap().push(request);
+                open.push(socket);
+            }
+        });
+        let db = adapter_at(&url);
+        let wait = db.wait_for_changes(ChangesOptions {
+            since: Seq::Num(2),
+            doc_ids: Some(vec!["b".into()]),
+            ..Default::default()
+        });
+        let wait = tokio::time::timeout(Duration::from_secs(10), wait).await;
+        assert_eq!(wait.unwrap().unwrap(), ChangesWait::Changed);
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        let line = "POST /db/_changes?since=2&limit=1&filter=_doc_ids HTTP/1.1\r\n";
+        assert!(requests[1].starts_with(line), "{}", requests[1]);
+        assert!(
+            requests[1].ends_with(r#"{"doc_ids":["b"]}"#),
+            "{}",
+            requests[1]
         );
     }
 
