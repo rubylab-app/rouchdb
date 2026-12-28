@@ -6,6 +6,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use rouchdb::{Database, DocResult, Document, Plugin, ReplicationOptions, Result, RouchError};
 
+const REASON: &str = "bad docs are not allowed";
+
 /// Rejects documents with `"bad": true`, like a validate_doc_update.
 struct RejectBad;
 
@@ -17,7 +19,7 @@ impl Plugin for RejectBad {
 
     async fn before_write(&self, docs: &mut Vec<Document>) -> Result<()> {
         if docs.iter().any(|d| d.data.get("bad").is_some()) {
-            return Err(RouchError::BadRequest("bad docs are not allowed".into()));
+            return Err(RouchError::BadRequest(REASON.into()));
         }
         Ok(())
     }
@@ -84,6 +86,29 @@ async fn replication_runs_the_target_plugins() {
     let again = target.replicate_from(&source).await.unwrap();
     assert!(again.ok, "{:?}", again.errors);
     assert_eq!(again.docs_read, 0);
+}
+
+#[tokio::test]
+async fn a_plugin_rejection_is_a_denied_event_with_its_reason() {
+    let source = source_with_one_bad_doc().await;
+    let target = Database::memory("target").with_plugin(Arc::new(RejectBad));
+    let (result, mut rx) = source
+        .replicate_to_with_events(&target, ReplicationOptions::default())
+        .await
+        .unwrap();
+    assert_eq!((result.docs_written, result.doc_write_failures), (2, 1));
+    let mut denied = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        match event {
+            rouchdb::ReplicationEvent::Denied {
+                id, error, reason, ..
+            } => denied.push((id, error, reason.unwrap())),
+            rouchdb::ReplicationEvent::Error(e) => panic!("{e}"),
+            _ => {}
+        }
+    }
+    // The plugin's message, without the kind of error.
+    assert_eq!(denied, [("bad".into(), "forbidden".into(), REASON.into())]);
 }
 
 #[tokio::test]

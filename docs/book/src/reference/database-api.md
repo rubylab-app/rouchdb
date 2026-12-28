@@ -228,6 +228,7 @@ All replication methods implement the CouchDB replication protocol: checkpoint r
 | `ok` | `bool` | `true` if replication completed with no errors. |
 | `docs_read` | `u64` | Total number of documents read from the source changes feed. |
 | `docs_written` | `u64` | Total number of documents written to the target. |
+| `doc_write_failures` | `u64` | Total number of documents the target did not store, including those it denied. |
 | `errors` | `Vec<String>` | List of error messages encountered during replication. |
 | `last_seq` | `Seq` | The last sequence processed, used as the checkpoint for the next replication. |
 

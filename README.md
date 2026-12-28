@@ -168,7 +168,8 @@ async fn live_push(local: &Database, remote: &Database) {
 
     while let Some(event) = rx.recv().await {
         match event {
-            ReplicationEvent::Change { docs_read, .. } => println!("synced {docs_read} docs"),
+            ReplicationEvent::Change { docs_written, .. } => println!("synced {docs_written} docs"),
+            ReplicationEvent::Denied { id, reason, .. } => eprintln!("{id} rejected: {reason:?}"),
             ReplicationEvent::Paused => println!("up to date"),
             ReplicationEvent::Error(msg) => eprintln!("error: {msg}"),
             _ => {}

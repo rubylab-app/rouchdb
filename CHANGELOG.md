@@ -14,6 +14,7 @@ This project follows [Semantic Versioning](https://semver.org/). Since we are pr
 - **`rouchdb-cli` is published on crates.io**: `cargo install rouchdb-cli` installs the `rouchdb` command-line tool (including `rouchdb migrate`) without cloning the repository. It has its own crate README and follows the workspace version. `rouchdb-server`, `rouchdb-bench` and `rouchdb-compat-tests` stay unpublished.
 - **`Database::delete_index_in(ddoc, name)`** ([#41](https://github.com/rubylab-app/rouchdb/issues/41)) deletes the Mango index of one design document, on local and HTTP databases.
 - **`rouchdb-server` reports running compactions** ([#59](https://github.com/rubylab-app/rouchdb/issues/59)) in `GET /_active_tasks` and as `compact_running` in `GET /{db}`; they always said that nothing was running. Only compactions are listed, without progress.
+- **More detailed replication events** ([#58](https://github.com/rubylab-app/rouchdb/issues/58)): `ReplicationEvent::Change` has `docs_written`, `doc_write_failures` and `last_seq`; the new `Denied { id, error, reason }` reports a document that the target rejected, and `CaughtUp { last_seq }` the position when a live replication has nothing left to copy. `ReplicationResult` has `doc_write_failures`.
 
 ### Changed
 
@@ -23,6 +24,12 @@ This project follows [Semantic Versioning](https://semver.org/). Since we are pr
   - `delete_index(name)` returns `BadRequest`, and deletes nothing, if several design documents have an index with that name.
   - `IndexInfo::ddoc` and `ExplainIndex::ddoc` are the full id (`_design/dd1`), also when the index was created with `dd1`.
   - `POST /{db}/_index` answers `"exists"` only if the design document did not change.
+- **Replication events report changes of state and totals** ([#58](https://github.com/rubylab-app/rouchdb/issues/58)); see the [migration guide](docs/book/src/upgrading/0.5-to-0.6.md#replication-events):
+  - A document rejected by the target sends `Denied` instead of `Error`.
+  - A live replication sends `Active` and `Paused` only when its state changes. It sent both on every idle poll of an HTTP source, which filled the event channel and stalled the replication if nobody read it.
+  - The counters of a live replication are totals since it started instead of those of the last pass.
+  - A live replication that ends because of an error sends a `Complete` with `ok: false` and the error.
+  - The reason of a plugin rejection is the plugin's message, without the kind of error (`forbidden: `).
 
 ### Fixed
 

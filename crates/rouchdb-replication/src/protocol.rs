@@ -133,14 +133,24 @@ fn deadline_after(interval: Duration) -> Instant {
 
 /// Result of a completed replication.
 ///
+/// In the [`Complete`](ReplicationEvent::Complete) of a live replication the
+/// counters are totals since it started, while `ok`, `errors` and `last_seq`
+/// describe its latest pass.
+///
 /// `#[non_exhaustive]`: fields may be added in minor releases.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct ReplicationResult {
+    /// Whether there were no errors.
     pub ok: bool,
+    /// Change events processed.
     pub docs_read: u64,
+    /// Document revisions the target stored.
     pub docs_written: u64,
+    /// Document revisions the target did not store, denied ones included.
+    pub doc_write_failures: u64,
     pub errors: Vec<String>,
+    /// The end of the last completed batch.
     pub last_seq: Seq,
     /// Conditions that did not stop the replication but that the caller
     /// should know about. Currently: the source and the target report the
@@ -162,13 +172,40 @@ pub struct ReplicationResult {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum ReplicationEvent {
+    /// A batch was written. The counters are totals since the replication
+    /// started (see [`ReplicationResult`]).
     #[non_exhaustive]
     Change {
         docs_read: u64,
+        docs_written: u64,
+        doc_write_failures: u64,
+        /// The end of this batch, or of the previous one if this one had a
+        /// failure that stops the pass. It does not prove that the
+        /// checkpoint was stored, which happens later.
+        last_seq: Seq,
     },
+    /// The target rejected a document for good (`forbidden` or
+    /// `unauthorized`). The replication goes on without it.
+    #[non_exhaustive]
+    Denied {
+        id: String,
+        /// `forbidden` or `unauthorized`.
+        error: String,
+        reason: Option<String>,
+    },
+    /// A live replication processed every change of the source up to
+    /// `last_seq`. Followed by `Paused`.
+    #[non_exhaustive]
+    CaughtUp { last_seq: Seq },
+    /// A live replication waits for changes. Sent once, not on every poll.
     Paused,
+    /// The replication started, or, in a live one, there are changes to
+    /// process after a pause or an error.
     Active,
+    /// The replication ended: no event follows.
     Complete(ReplicationResult),
+    /// The pass failed. A live replication with `retry` tries again;
+    /// otherwise it ends.
     Error(String),
     /// A condition that does not stop the replication, also listed in
     /// [`ReplicationResult::warnings`]. A live replication sends it once
@@ -333,6 +370,8 @@ pub async fn replicate_with_events(
 /// Result of one pass of the replication loop.
 struct RunOutcome {
     result: ReplicationResult,
+    /// The pass found changes, though maybe none to copy.
+    found_changes: bool,
     /// Set when the pass stopped at a batch it could not fully replicate
     /// (the checkpoint was not advanced past it), so it must be retried.
     failure: Option<String>,
@@ -347,6 +386,7 @@ fn is_denied(error: &str) -> bool {
 #[derive(Clone, Copy, Default)]
 struct Observer<'a> {
     events: Option<&'a mpsc::Sender<ReplicationEvent>>,
+    /// Only a live replication has it.
     progress: Option<&'a Progress>,
 }
 
@@ -357,85 +397,128 @@ impl Observer<'_> {
             let _ = tx.send(event).await;
         }
     }
+
+    /// A live replication found changes: tell so if it was not active.
+    async fn found_changes(&self) {
+        if let Some(progress) = self.progress
+            && progress.set_status(Status::Active)
+        {
+            self.emit(ReplicationEvent::Active).await;
+        }
+    }
+
+    /// A live replication has nothing left to process: tell so once.
+    async fn caught_up(&self, last_seq: &Seq) {
+        if let Some(progress) = self.progress
+            && progress.set_status(Status::Paused)
+        {
+            self.emit(ReplicationEvent::CaughtUp {
+                last_seq: last_seq.clone(),
+            })
+            .await;
+            self.emit(ReplicationEvent::Paused).await;
+        }
+    }
+}
+
+/// What the events of a live replication said last.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Status {
+    /// Nothing yet, or an error.
+    Unknown,
+    Active,
+    Paused,
 }
 
 /// How far a live replication got. It outlives the replication's future,
 /// which a cancel drops at any point.
-#[derive(Default)]
 struct Progress(Mutex<ProgressState>);
 
-#[derive(Default)]
 struct ProgressState {
-    /// The result of the last pass that ended.
-    last_pass: Option<ReplicationResult>,
-    /// The batches finished by the pass in progress, once there are any.
-    current_pass: Option<ReplicationResult>,
-    /// The error that ended the last pass, if nothing finished since.
-    error: Option<String>,
-    /// Where the pass in progress started.
-    start: Seq,
-    /// The warnings of the session.
-    warnings: Vec<String>,
+    status: Status,
+    /// The totals of the whole replication, and the outcome of its latest
+    /// pass: the one running, once it finished a batch, or the one before.
+    result: ReplicationResult,
+    /// The pass that is running finished a batch.
+    batch_finished: bool,
 }
 
 impl Progress {
+    fn new(since: Seq) -> Self {
+        Progress(Mutex::new(ProgressState {
+            status: Status::Unknown,
+            result: ReplicationResult::empty(since),
+            batch_finished: false,
+        }))
+    }
+
     fn lock(&self) -> MutexGuard<'_, ProgressState> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn pass_started(&self, start: Seq, warnings: &[String]) {
+    /// Returns whether the status changed.
+    fn set_status(&self, status: Status) -> bool {
+        std::mem::replace(&mut self.lock().status, status) != status
+    }
+
+    /// A pass starts to read the feed at `since`. Returns the result it
+    /// builds upon: the totals so far.
+    fn pass_started(&self, since: &Seq, warnings: &[String]) -> ReplicationResult {
+        let result = &mut self.lock().result;
+        result.last_seq = since.clone();
+        result.warnings = warnings.to_vec();
+        ReplicationResult {
+            ok: true,
+            errors: Vec::new(),
+            ..result.clone()
+        }
+    }
+
+    /// The running pass finished a batch, or all of them.
+    fn advanced(&self, result: ReplicationResult) {
         let mut state = self.lock();
-        state.start = start;
-        state.warnings = warnings.to_vec();
+        state.result = result;
+        state.batch_finished = true;
     }
 
-    fn batch_finished(&self, result: ReplicationResult) {
+    /// The running pass ended, with an error if it could not go on.
+    fn pass_ended(&self, error: Option<&str>) {
         let mut state = self.lock();
-        state.current_pass = Some(result);
-        state.error = None;
+        let batch_finished = std::mem::take(&mut state.batch_finished);
+        if let Some(error) = error {
+            if !batch_finished {
+                // Those of the pass before.
+                state.result.errors.clear();
+            }
+            state.result.ok = false;
+            state.result.errors.push(error.to_string());
+        }
     }
 
-    fn pass_ended(&self, result: ReplicationResult) {
-        let mut state = self.lock();
-        state.last_pass = Some(result);
-        state.current_pass = None;
-        state.error = None;
-    }
-
-    fn pass_failed(&self, error: String) {
-        self.lock().error = Some(error);
-    }
-
-    /// The result of a replication that ended by itself: its last pass's, if
-    /// one ended.
-    fn into_last_pass(self) -> Option<ReplicationResult> {
+    fn into_result(self) -> ReplicationResult {
         self.0
             .into_inner()
             .unwrap_or_else(|e| e.into_inner())
-            .last_pass
+            .result
+    }
+}
+
+impl ReplicationResult {
+    fn empty(last_seq: Seq) -> Self {
+        ReplicationResult {
+            ok: true,
+            docs_read: 0,
+            docs_written: 0,
+            doc_write_failures: 0,
+            errors: Vec::new(),
+            last_seq,
+            warnings: Vec::new(),
+        }
     }
 
-    /// The result of a cancelled replication: the finished batches of the
-    /// interrupted pass, or the last pass that ended, or nothing copied.
-    fn into_cancelled(self) -> ReplicationResult {
-        let state = self.0.into_inner().unwrap_or_else(|e| e.into_inner());
-        let mut result =
-            state
-                .current_pass
-                .or(state.last_pass)
-                .unwrap_or_else(|| ReplicationResult {
-                    ok: true,
-                    docs_read: 0,
-                    docs_written: 0,
-                    errors: Vec::new(),
-                    last_seq: state.start,
-                    warnings: state.warnings,
-                });
-        if let Some(error) = state.error {
-            result.ok = false;
-            result.errors.push(error);
-        }
-        result
+    fn add_error(&mut self, error: String) {
+        self.ok = false;
+        self.errors.push(error);
     }
 }
 
@@ -532,41 +615,36 @@ async fn run_replication(
         _ => None,
     };
 
-    let mut total_docs_read = 0u64;
-    let mut total_docs_written = 0u64;
-    let mut errors = Vec::new();
-    let mut current_seq = since;
+    // Everything up to the last finished batch. Its `last_seq` is the
+    // position of the pass.
+    let mut result = match observer.progress {
+        Some(progress) => progress.pass_started(&since, &session.warnings),
+        None => ReplicationResult {
+            warnings: session.warnings.clone(),
+            ..ReplicationResult::empty(since)
+        },
+    };
+    let batch_finished = |result: &ReplicationResult| {
+        if let Some(progress) = observer.progress {
+            progress.advanced(result.clone());
+        }
+    };
     // Last sequence stored in (or read from) the checkpoint.
-    let mut checkpointed_seq = current_seq.clone();
+    let mut checkpointed_seq = result.last_seq.clone();
+    let mut found_changes = false;
     let mut failed = false;
     let mut checkpoint_failed = false;
 
-    // The result as of the last finished batch.
-    let result = |docs_read, docs_written, errors: &[String], last_seq: &Seq| ReplicationResult {
-        ok: errors.is_empty(),
-        docs_read,
-        docs_written,
-        errors: errors.to_vec(),
-        last_seq: last_seq.clone(),
-        warnings: session.warnings.clone(),
-    };
-    let batch_finished = |docs_read, docs_written, errors: &[String], last_seq: &Seq| {
-        if let Some(progress) = observer.progress {
-            progress.batch_finished(result(docs_read, docs_written, errors, last_seq));
-        }
-    };
-    if let Some(progress) = observer.progress {
-        progress.pass_started(current_seq.clone(), &session.warnings);
+    if observer.progress.is_none() {
+        observer.emit(ReplicationEvent::Active).await;
     }
-
-    observer.emit(ReplicationEvent::Active).await;
 
     loop {
         // Step 2: Fetch changes from source. `all_docs` style lists every
         // leaf, so conflicting branches are replicated, not just the winner.
         let changes = source
             .changes(ChangesOptions {
-                since: current_seq.clone(),
+                since: result.last_seq.clone(),
                 limit: Some(opts.batch_size),
                 include_docs: false,
                 doc_ids: filter_doc_ids.clone(),
@@ -578,11 +656,13 @@ async fn run_replication(
         if changes.results.is_empty() {
             // No more changes, though the feed may have moved past changes
             // excluded by a doc_ids filter.
-            if seq_after(&changes.last_seq, &current_seq) {
-                current_seq = changes.last_seq;
+            if seq_after(&changes.last_seq, &result.last_seq) {
+                result.last_seq = changes.last_seq;
             }
             break;
         }
+        found_changes = true;
+        observer.found_changes().await;
 
         let batch_last_seq = changes.last_seq;
 
@@ -594,11 +674,13 @@ async fn run_replication(
             _ => changes.results.iter().collect(),
         };
 
-        total_docs_read += filtered_changes.len() as u64;
+        // Counted in `result` once the batch ends: a pass that fails in the
+        // middle of one processes it again.
+        let docs_read = filtered_changes.len() as u64;
 
         if filtered_changes.is_empty() {
-            current_seq = batch_last_seq;
-            batch_finished(total_docs_read, total_docs_written, &errors, &current_seq);
+            result.last_seq = batch_last_seq;
+            batch_finished(&result);
             if (changes.results.len() as u64) < opts.batch_size {
                 break;
             }
@@ -616,8 +698,9 @@ async fn run_replication(
 
         if diff.results.is_empty() {
             // Target already has everything in this batch
-            current_seq = batch_last_seq;
-            batch_finished(total_docs_read, total_docs_written, &errors, &current_seq);
+            result.docs_read += docs_read;
+            result.last_seq = batch_last_seq;
+            batch_finished(&result);
             if (changes.results.len() as u64) < opts.batch_size {
                 break;
             }
@@ -637,13 +720,13 @@ async fn run_replication(
         // Step 5: Write to target with new_edits=false
         let mut docs_to_write: Vec<Document> = Vec::new();
         let mut batch_failed = false;
-        for result in &bulk_get_response.results {
-            for doc in &result.docs {
+        for item in &bulk_get_response.results {
+            for doc in &item.docs {
                 if let Some(ref json) = doc.ok {
                     match Document::from_json(json.clone()) {
                         Ok(document) => docs_to_write.push(document),
                         Err(e) => {
-                            errors.push(format!("parse error for {}: {}", result.id, e));
+                            result.add_error(format!("parse error for {}: {}", item.id, e));
                             batch_failed = true;
                         }
                     }
@@ -651,12 +734,12 @@ async fn run_replication(
                     // A rev that vanished after the feed listed it (edited
                     // then compacted, or purged) is not needed: its successor
                     // has a later seq. Any other failure must be retried.
-                    if err.error == "not_found" && !is_leaf(source, &result.id, &err.rev).await? {
+                    if err.error == "not_found" && !is_leaf(source, &item.id, &err.rev).await? {
                         continue;
                     }
-                    errors.push(format!(
+                    result.add_error(format!(
                         "fetch error for {} {}: {}: {}",
-                        result.id, err.rev, err.error, err.reason
+                        item.id, err.rev, err.error, err.reason
                     ));
                     batch_failed = true;
                 }
@@ -688,24 +771,36 @@ async fn run_replication(
                     // PouchDB's `denied`, report it and move on so a single
                     // doc cannot stall the replication forever.
                     observer
-                        .emit(ReplicationEvent::Error(message.clone()))
+                        .emit(ReplicationEvent::Denied {
+                            id: wr.id.clone(),
+                            error: error.to_string(),
+                            reason: wr.reason.clone(),
+                        })
                         .await;
                 } else {
                     batch_failed = true;
                 }
-                errors.push(message);
+                result.add_error(message);
             }
 
             // With new_edits=false CouchDB replies only with the docs that
             // failed (an empty array means every doc was stored), so count
             // what was sent minus the reported failures.
             let failed = write_results.iter().filter(|wr| !wr.ok).count() as u64;
-            total_docs_written += attempted - failed;
+            result.docs_written += attempted - failed;
+            result.doc_write_failures += failed;
+        }
+        result.docs_read += docs_read;
+        if !batch_failed {
+            result.last_seq = batch_last_seq;
         }
 
         observer
             .emit(ReplicationEvent::Change {
-                docs_read: total_docs_read,
+                docs_read: result.docs_read,
+                docs_written: result.docs_written,
+                doc_write_failures: result.doc_write_failures,
+                last_seq: result.last_seq.clone(),
             })
             .await;
 
@@ -718,20 +813,19 @@ async fn run_replication(
         }
 
         // Step 6: Save checkpoint (if enabled)
-        current_seq = batch_last_seq;
         if let Some(checkpointer) = checkpointer {
             if let Err(e) = checkpointer
-                .write_checkpoint(source, target, current_seq.clone())
+                .write_checkpoint(source, target, result.last_seq.clone())
                 .await
             {
-                errors.push(format!("checkpoint write failed: {}", e));
+                result.add_error(format!("checkpoint write failed: {}", e));
                 failed = true;
                 checkpoint_failed = true;
                 break;
             }
-            checkpointed_seq = current_seq.clone();
+            checkpointed_seq = result.last_seq.clone();
         }
-        batch_finished(total_docs_read, total_docs_written, &errors, &current_seq);
+        batch_finished(&result);
 
         // Check if we got fewer results than batch_size (last batch)
         if (changes.results.len() as u64) < opts.batch_size {
@@ -741,22 +835,23 @@ async fn run_replication(
 
     // Batches that needed no writes (filtered out, or already on the
     // target) are progress too: save it once so the next run does not
-    // rescan them. After a failure `current_seq` still stops before the
+    // rescan them. After a failure `last_seq` still stops before the
     // failed batch, so this never skips anything.
     if let Some(checkpointer) = checkpointer
         && !checkpoint_failed
-        && current_seq != checkpointed_seq
+        && result.last_seq != checkpointed_seq
         && let Err(e) = checkpointer
-            .write_checkpoint(source, target, current_seq.clone())
+            .write_checkpoint(source, target, result.last_seq.clone())
             .await
     {
-        errors.push(format!("checkpoint write failed: {}", e));
+        result.add_error(format!("checkpoint write failed: {}", e));
         failed = true;
     }
 
-    let failure = failed.then(|| errors.join("; "));
+    let failure = failed.then(|| result.errors.join("; "));
     Ok(RunOutcome {
-        result: result(total_docs_read, total_docs_written, &errors, &current_seq),
+        result,
+        found_changes,
         failure,
     })
 }
@@ -775,7 +870,7 @@ async fn run_replication(
 /// Cancelling stops the replication at once, wherever it is: a request in
 /// flight is dropped, not awaited, and the last event is one
 /// [`ReplicationEvent::Complete`], for which the channel always has room. It
-/// counts the batches that finished; the target may also have stored
+/// has the totals of the whole replication, up to the last finished batch; the target may also have stored
 /// documents of the interrupted batch, which the next replication does not
 /// copy again. A local write that already started (redb runs it on another
 /// thread) still ends, maybe after `Complete`, and keeps the database open
@@ -798,8 +893,10 @@ async fn run_replication(
 /// checkpoints and sends one [`ReplicationEvent::Warning`] (see
 /// [`ReplicationResult::warnings`]).
 ///
-/// An invalid [`ReplicationFilter::Selector`] sends one `Error` event and
-/// ends the replication (even with `retry`) before anything is read or
+/// Without `retry`, an error ends the replication: an `Error` event and then a
+/// `Complete` with `ok: false`. An invalid
+/// [`ReplicationFilter::Selector`] sends one `Error` event and no `Complete`,
+/// and ends the replication (even with `retry`) before anything is read or
 /// written.
 pub fn replicate_live(
     source: Arc<dyn Adapter>,
@@ -820,11 +917,11 @@ pub fn replicate_live(
 
     let cancel = CancellationToken::new();
     let cancelled = cancel.clone();
-    let progress = Arc::new(Progress::default());
-    progress.lock().start = opts.since.clone().unwrap_or_default();
+    let progress = Arc::new(Progress::new(opts.since.clone().unwrap_or_default()));
     let run_progress = progress.clone();
 
-    // Owns the adapters and the sender: dropping it stops the replication
+    // Resolves to whether the replication started. Owns the adapters and the
+    // sender: dropping it stops the replication
     // wherever it is and releases them. The checkpoint is written after the
     // documents, and replicated writes are idempotent, so this leaves the
     // same state as a lost connection.
@@ -836,8 +933,12 @@ pub fn replicate_live(
             Ok(selector) => selector,
             Err(e) => {
                 let _ = tx.send(ReplicationEvent::Error(e.to_string())).await;
-                return;
+                return false;
             }
+        };
+        let observer = Observer {
+            events: Some(&tx),
+            progress: Some(&progress),
         };
         // Subscribed before the first pass, so a change made during a pass
         // wakes the next one up. The target is followed only for resets (it
@@ -888,32 +989,25 @@ pub fn replicate_live(
                     selector.as_ref(),
                     session,
                     since.clone(),
-                    Observer {
-                        events: Some(&tx),
-                        progress: Some(&progress),
-                    },
+                    observer,
                 )
                 .await
             }
             .await;
 
-            // Whether the pass caught up with the source without reporting
-            // Paused yet.
-            let mut caught_up = false;
             let failure = match result {
                 Ok(outcome) => {
-                    // Resume the next pass where this one stopped.
-                    since = Some(outcome.result.last_seq.clone());
+                    let last_seq = outcome.result.last_seq.clone();
+                    progress.advanced(outcome.result);
+                    progress.pass_ended(None);
                     if outcome.failure.is_none() {
                         attempt = 0; // Reset retry counter on success
-                        if outcome.result.docs_read == 0 {
-                            // No changes — emit Paused and wait
-                            let _ = tx.send(ReplicationEvent::Paused).await;
-                        } else {
-                            caught_up = true;
+                        if !outcome.found_changes {
+                            observer.caught_up(&last_seq).await;
                         }
                     }
-                    progress.pass_ended(outcome.result);
+                    // Resume the next pass where this one stopped.
+                    since = Some(last_seq);
                     outcome.failure
                 }
                 Err(e) => {
@@ -921,12 +1015,14 @@ pub fn replicate_live(
                     // derived (an HTTP adapter then falls back to its URL):
                     // derive it again on the next attempt.
                     session = None;
-                    progress.pass_failed(e.to_string());
-                    Some(e.to_string())
+                    let message = e.to_string();
+                    progress.pass_ended(Some(&message));
+                    Some(message)
                 }
             };
 
             if let Some(message) = failure {
+                progress.set_status(Status::Unknown);
                 let _ = tx.send(ReplicationEvent::Error(message)).await;
                 if retry {
                     attempt += 1;
@@ -940,7 +1036,7 @@ pub fn replicate_live(
                     tokio::time::sleep(delay).await;
                     continue 'live;
                 } else {
-                    break 'live;
+                    return true;
                 }
             }
 
@@ -977,8 +1073,8 @@ pub fn replicate_live(
             // poll_interval without them) or a reset of the target (its
             // notifications, or its id checked every poll_interval without
             // them).
-            if caught_up && notices.is_some() {
-                let _ = tx.send(ReplicationEvent::Paused).await;
+            if let Some(last_seq) = &since {
+                observer.caught_up(last_seq).await;
             }
             let mut deadline = deadline_after(poll_interval);
             loop {
@@ -1029,20 +1125,15 @@ pub fn replicate_live(
     };
 
     tokio::spawn(async move {
-        let cancelled = tokio::select! {
+        let started = tokio::select! {
             biased;
             _ = cancelled.cancelled() => true,
-            _ = run => false,
+            started = run => started,
         };
         // `select!` dropped `run`, and with it the adapters.
         let progress = Arc::into_inner(progress).expect("`run` had the only other reference");
-        let result = if cancelled {
-            Some(progress.into_cancelled())
-        } else {
-            progress.into_last_pass()
-        };
-        if let Some(result) = result {
-            complete.send(ReplicationEvent::Complete(result));
+        if started {
+            complete.send(ReplicationEvent::Complete(progress.into_result()));
         }
     });
 
@@ -2578,11 +2669,22 @@ mod tests {
         assert_eq!(r1.docs_written, 2);
         assert!(r1.errors.iter().any(|e| e.contains("x")), "{:?}", r1.errors);
         assert!(target.get("b", GetOptions::default()).await.is_ok());
-        let mut denied_reported = false;
+        assert_eq!(r1.doc_write_failures, 1);
+        let mut events = Vec::new();
         while let Ok(event) = rx.try_recv() {
-            denied_reported |= matches!(event, ReplicationEvent::Error(ref m) if m.contains("x"));
+            events.push(event);
         }
-        assert!(denied_reported);
+        assert_eq!(
+            described(&events),
+            [
+                "active",
+                "change read=1 written=1 failed=0 seq=1",
+                "denied x: forbidden: injected",
+                "change read=2 written=1 failed=1 seq=2",
+                "change read=3 written=2 failed=1 seq=3",
+                "complete ok=false read=3 written=2 failed=1 seq=3 errors=1",
+            ]
+        );
 
         // The checkpoint moved past `x`, so it is not retried forever.
         let r2 = replicate(&source, &target, opts()).await.unwrap();
@@ -2608,9 +2710,27 @@ mod tests {
             ..Default::default()
         };
 
-        let r1 = replicate(&source, &target, opts()).await.unwrap();
+        let (tx, mut rx) = mpsc::channel(64);
+        let r1 = replicate_with_events(&source, &target, opts(), tx)
+            .await
+            .unwrap();
         assert!(!r1.ok);
+        assert_eq!((r1.docs_written, r1.doc_write_failures), (1, 1));
         assert!(target.get("b", GetOptions::default()).await.is_err());
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            events.push(event);
+        }
+        // The position stays before the batch that failed.
+        assert_eq!(
+            described(&events),
+            [
+                "active",
+                "change read=1 written=1 failed=0 seq=1",
+                "change read=2 written=1 failed=1 seq=1",
+                "complete ok=false read=2 written=1 failed=1 seq=1 errors=1",
+            ]
+        );
 
         target.heal();
         let r2 = replicate(&source, &target, opts()).await.unwrap();
@@ -2657,6 +2777,41 @@ mod tests {
                 .any(|e| matches!(e, ReplicationEvent::Error(m) if m.contains("x")))
         );
         assert!(matches!(events.last(), Some(ReplicationEvent::Complete(r)) if !r.ok));
+    }
+
+    /// One line per event, to compare whole sequences.
+    fn described(events: &[ReplicationEvent]) -> Vec<String> {
+        events
+            .iter()
+            .map(|e| match e {
+                ReplicationEvent::Active => "active".into(),
+                ReplicationEvent::Paused => "paused".into(),
+                ReplicationEvent::CaughtUp { last_seq } => format!("caught up seq={last_seq}"),
+                ReplicationEvent::Change {
+                    docs_read,
+                    docs_written,
+                    doc_write_failures,
+                    last_seq,
+                } => format!(
+                    "change read={docs_read} written={docs_written} \
+                     failed={doc_write_failures} seq={last_seq}"
+                ),
+                ReplicationEvent::Denied { id, error, reason } => {
+                    format!("denied {id}: {error}: {}", reason.as_deref().unwrap())
+                }
+                ReplicationEvent::Complete(r) => format!(
+                    "complete ok={} read={} written={} failed={} seq={} errors={}",
+                    r.ok,
+                    r.docs_read,
+                    r.docs_written,
+                    r.doc_write_failures,
+                    r.last_seq,
+                    r.errors.len()
+                ),
+                ReplicationEvent::Error(m) => format!("error {m}"),
+                ReplicationEvent::Warning(m) => format!("warning {m}"),
+            })
+            .collect()
     }
 
     /// Wait (bounded) for the first event matching `pred`.
@@ -3835,6 +3990,296 @@ mod tests {
         .await
         .expect("the replication stopped");
         drop(handle);
+    }
+
+    // -----------------------------------------------------------------------
+    // Events of a live replication
+    // -----------------------------------------------------------------------
+
+    /// Collect the events up to the next `Paused`, included (bounded).
+    async fn until_paused(rx: &mut mpsc::Receiver<ReplicationEvent>) -> Vec<ReplicationEvent> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut events = Vec::new();
+            loop {
+                events.push(rx.recv().await.expect("the replication ended"));
+                if let Some(ReplicationEvent::Paused) = events.last() {
+                    return events;
+                }
+            }
+        })
+        .await
+        .expect("the replication did not pause")
+    }
+
+    fn polling(millis: u64) -> ReplicationOptions {
+        ReplicationOptions {
+            live: true,
+            poll_interval: Duration::from_millis(millis),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn live_events_only_report_changes_of_state() {
+        // With and without notices.
+        let sources: [Arc<dyn Adapter>; 2] = [
+            Arc::new(numbered_docs(3).await),
+            Arc::new(Quiet(numbered_docs(3).await)),
+        ];
+        for source in sources {
+            let target = Arc::new(MemoryAdapter::new("target"));
+            let (mut rx, handle) = replicate_live(source.clone(), target, polling(5));
+            assert_eq!(
+                described(&until_paused(&mut rx).await),
+                [
+                    "active",
+                    "change read=3 written=3 failed=0 seq=3",
+                    "caught up seq=3",
+                    "paused"
+                ]
+            );
+            // Idle polls are silent.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(rx.is_empty());
+
+            // The counters are totals.
+            put_doc(source.as_ref(), "later", serde_json::json!({})).await;
+            assert_eq!(
+                described(&until_paused(&mut rx).await),
+                [
+                    "active",
+                    "change read=4 written=4 failed=0 seq=4",
+                    "caught up seq=4",
+                    "paused"
+                ]
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            handle.cancel();
+            assert_eq!(
+                described(&remaining_events(&mut rx).await),
+                ["complete ok=true read=4 written=4 failed=0 seq=4 errors=0"]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_idle_replication_does_not_fill_the_event_channel() {
+        let source = Arc::new(Faulty::new(numbered_docs(1).await, Faults::default()));
+        let target = Arc::new(MemoryAdapter::new("target"));
+        let (rx, _handle) = replicate_live(source.clone(), target.clone(), polling(1));
+        // More idle polls than events fit in the channel.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while source
+                .changes_calls
+                .load(std::sync::atomic::Ordering::SeqCst)
+                < 100
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the replication stalled");
+        put_doc(&source.inner, "later", serde_json::json!({})).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while doc_count(target.as_ref()).await < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the replication stalled");
+        // Two rounds of active, change, caught up and paused at most.
+        assert!(rx.len() <= 8, "{}", rx.len());
+    }
+
+    #[tokio::test]
+    async fn caught_up_has_the_position_of_a_pass_that_wrote_nothing() {
+        let source = Arc::new(numbered_docs(5).await);
+        let synced = Arc::new(MemoryAdapter::new("synced"));
+        replicate(source.as_ref(), synced.as_ref(), Default::default())
+            .await
+            .unwrap();
+        let empty = Arc::new(MemoryAdapter::new("empty"));
+        let cases: [(_, _, &[&str]); 4] = [
+            // The checkpoint is at the end.
+            (synced.clone(), polling(5), &["caught up seq=5", "paused"]),
+            (
+                synced.clone(),
+                ReplicationOptions {
+                    checkpoint: false,
+                    ..polling(5)
+                },
+                &["active", "caught up seq=5", "paused"],
+            ),
+            (
+                empty.clone(),
+                ReplicationOptions {
+                    filter: Some(ReplicationFilter::DocIds(vec!["missing".into()])),
+                    ..polling(5)
+                },
+                &["caught up seq=5", "paused"],
+            ),
+            (
+                empty,
+                ReplicationOptions {
+                    filter: Some(ReplicationFilter::Custom(Arc::new(|_| false))),
+                    ..polling(5)
+                },
+                &["active", "caught up seq=5", "paused"],
+            ),
+        ];
+        for (target, opts, expected) in cases {
+            let (mut rx, _handle) = replicate_live(source.clone(), target, opts);
+            assert_eq!(described(&until_paused(&mut rx).await), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_live_replication_reports_denied_documents_and_goes_on() {
+        let source = Arc::new(numbered_docs(3).await);
+        let target = Arc::new(Faulty::new(
+            MemoryAdapter::new("target"),
+            Faults {
+                write_error: Some(("d0001".into(), "unauthorized".into())),
+                ..Default::default()
+            },
+        ));
+        let (mut rx, handle) = replicate_live(source, target, one_by_one());
+        assert_eq!(
+            described(&until_paused(&mut rx).await),
+            [
+                "active",
+                "change read=1 written=1 failed=0 seq=1",
+                "denied d0001: unauthorized: injected",
+                "change read=2 written=1 failed=1 seq=2",
+                "change read=3 written=2 failed=1 seq=3",
+                "caught up seq=3",
+                "paused"
+            ]
+        );
+        handle.cancel();
+        assert_eq!(
+            described(&remaining_events(&mut rx).await),
+            ["complete ok=false read=3 written=2 failed=1 seq=3 errors=1"]
+        );
+    }
+
+    #[tokio::test]
+    async fn events_after_an_error_that_is_retried() {
+        let target = Arc::new(Faulty::new(
+            MemoryAdapter::new("target"),
+            Faults {
+                bulk_docs_fails_on_call: Some(2),
+                ..Default::default()
+            },
+        ));
+        let (heal, healed) = std::sync::mpsc::channel::<()>();
+        let healed = std::sync::Mutex::new(healed);
+        let to_heal = Arc::downgrade(&target);
+        let (mut rx, handle) = replicate_live(
+            Arc::new(numbered_docs(3).await),
+            target.clone(),
+            ReplicationOptions {
+                retry: true,
+                back_off_function: Some(Box::new(move |_| {
+                    // A target that was put offline comes back.
+                    if healed.lock().unwrap().try_recv().is_ok() {
+                        to_heal.upgrade().unwrap().heal();
+                    }
+                    Duration::from_millis(1)
+                })),
+                poll_interval: Duration::from_millis(5),
+                ..one_by_one()
+            },
+        );
+        // In the middle of a pass: active again.
+        assert_eq!(
+            described(&until_paused(&mut rx).await),
+            [
+                "active",
+                "change read=1 written=1 failed=0 seq=1",
+                "error database error: connection reset",
+                "active",
+                "change read=2 written=2 failed=0 seq=2",
+                "change read=3 written=3 failed=0 seq=3",
+                "caught up seq=3",
+                "paused"
+            ]
+        );
+        // While idle: paused again. (The new id starts a new session.)
+        heal.send(()).unwrap();
+        target.faults.lock().unwrap().offline_id = Some("offline".into());
+        let events = described(&until_paused(&mut rx).await);
+        assert_eq!(
+            events,
+            ["error database error: offline", "caught up seq=3", "paused"]
+        );
+        handle.cancel();
+        assert_eq!(
+            described(&remaining_events(&mut rx).await),
+            ["complete ok=true read=3 written=3 failed=0 seq=3 errors=0"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_terminal_error_ends_with_a_failed_complete() {
+        let source = Arc::new(Faulty::new(numbered_docs(3).await, Faults::default()));
+        let id = source.id().await.unwrap();
+        let go_offline = || {
+            source.faults.lock().unwrap().offline_id = Some(id.clone());
+        };
+        let start = || {
+            replicate_live(
+                source.clone(),
+                Arc::new(MemoryAdapter::new("target")),
+                polling(5),
+            )
+        };
+        let (mut rx, _handle) = start();
+        until_paused(&mut rx).await;
+        go_offline();
+        assert_eq!(
+            described(&remaining_events(&mut rx).await),
+            [
+                "error database error: offline",
+                "complete ok=false read=3 written=3 failed=0 seq=3 errors=1"
+            ]
+        );
+
+        // On the first pass too.
+        let (mut rx, _handle) = start();
+        assert_eq!(
+            described(&remaining_events(&mut rx).await),
+            [
+                "error database error: offline",
+                "complete ok=false read=0 written=0 failed=0 seq=0 errors=1"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn repeated_errors_do_not_pile_up_in_the_result() {
+        let source = Arc::new(Faulty::new(
+            numbered_docs(1).await,
+            Faults {
+                offline_id: Some("offline".into()),
+                ..Default::default()
+            },
+        ));
+        let (mut rx, handle) = replicate_live(
+            source,
+            Arc::new(MemoryAdapter::new("target")),
+            ReplicationOptions {
+                retry: true,
+                back_off_function: Some(Box::new(|_| Duration::from_millis(1))),
+                ..polling(5)
+            },
+        );
+        for _ in 0..5 {
+            assert!(wait_for(&mut rx, |e| matches!(e, ReplicationEvent::Error(_))).await);
+        }
+        handle.cancel();
+        let events = remaining_events(&mut rx).await;
+        assert_eq!(only_complete(&events).errors.len(), 1);
     }
 
     // -----------------------------------------------------------------------

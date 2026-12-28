@@ -202,7 +202,7 @@ async fn live_replication_picks_up_new_docs() {
     assert!(
         wait_for(&mut rx, |e| matches!(
             e,
-            ReplicationEvent::Change { docs_read: 1, .. }
+            ReplicationEvent::Change { docs_read: 2, .. }
         ))
         .await
     );

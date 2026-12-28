@@ -238,8 +238,8 @@ The replication loop processes changes in batches of `batch_size` (default
   rather than starting over.
 - **Memory management:** Only one batch worth of documents is held in memory
   at a time.
-- **Incremental progress:** The `ReplicationResult` tracks `docs_read` and
-  `docs_written` across all batches.
+- **Incremental progress:** The `ReplicationResult` tracks `docs_read`,
+  `docs_written` and `doc_write_failures` across all batches.
 
 The loop terminates when a changes response returns fewer results than
 `batch_size`, indicating all changes have been consumed.
@@ -281,6 +281,7 @@ pub struct ReplicationResult {
     pub ok: bool,              // true if no errors occurred
     pub docs_read: u64,        // total change events processed
     pub docs_written: u64,     // total documents written to target
+    pub doc_write_failures: u64, // documents the target did not store
     pub errors: Vec<String>,   // individual doc errors (non-fatal)
     pub last_seq: Seq,         // final sequence reached
 }
@@ -336,13 +337,13 @@ continuous loop:
  │              Live Replication Loop               │
  │                                                  │
  │  ┌──────────────┐                                │
- │  │  One-shot    │──(changes found)──→ emit       │
- │  │  replicate() │       Complete event           │
+ │  │  one pass    │──(changes found)──→ emit       │
+ │  │              │    Active, Change per batch    │
  │  └──────┬───────┘                                │
  │         │                                        │
- │    (no changes)                                  │
+ │    (caught up)                                   │
  │         │                                        │
- │    emit Paused                                   │
+ │    emit CaughtUp, Paused (once)                  │
  │         │                                        │
  │    wait: source change notice, or               │
  │    sleep(poll_interval) without notices         │
@@ -363,8 +364,9 @@ Key implementation details:
   idempotent, so the state is the same as after a lost connection. A redb
   write that already started still commits, maybe after `Complete`.
 - **Event channel:** A `tokio::sync::mpsc::Sender<ReplicationEvent>`
-  streams progress events (`Active`, `Change`, `Complete`, `Paused`,
-  `Error`, `Warning`) to the caller. It holds 64 events, and a full channel
+  streams progress events to the caller. `Active`, `CaughtUp` and `Paused`
+  are only sent when the state changes, so idle polls are silent, and the
+  counters of `Change` and `Complete` are totals of the whole replication. It holds 64 events, and a full channel
   pauses the replication, so the receiver has to be drained or dropped. One
   more slot is reserved for the `Complete` that follows a cancel, which counts
   the finished batches.
@@ -392,10 +394,14 @@ The `replicate_with_events()` function is a one-shot replication that emits
 events through an `mpsc` channel as it progresses:
 
 - **`Active`** -- emitted when replication starts.
-- **`Change { docs_read }`** -- emitted after each batch of changes is
-  written to the target.
+- **`Change { docs_read, docs_written, doc_write_failures, last_seq }`** --
+  emitted after each batch of changes is written to the target.
+- **`Denied { id, error, reason }`** -- emitted for each document the target
+  rejects for good (`forbidden` or `unauthorized`).
 - **`Complete(ReplicationResult)`** -- emitted when replication finishes.
-- **`Error(String)`** -- emitted on per-document errors (non-fatal).
+
+`replicate_live()` also emits `CaughtUp { last_seq }`, `Paused` and
+`Error(String)`, the failure that stopped a pass.
 
 This enables UI progress tracking, logging, and monitoring without blocking
 the replication process.

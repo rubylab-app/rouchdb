@@ -10,6 +10,7 @@
 
 # Upgrading
 
+- [Migrating from 0.5 to 0.6](./upgrading/0.5-to-0.6.md)
 - [Migrating from 0.4 to 0.5](./upgrading/0.4-to-0.5.md)
 
 # Guides

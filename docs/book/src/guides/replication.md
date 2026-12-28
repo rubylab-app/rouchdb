@@ -229,6 +229,7 @@ println!("Last sequence:     {}", result.last_seq);
 | `ok` | `bool` | `true` if no errors occurred. |
 | `docs_read` | `u64` | Number of change events read from the source. |
 | `docs_written` | `u64` | Number of documents written to the target. |
+| `doc_write_failures` | `u64` | Number of documents the target did not store, including those it denied. |
 | `errors` | `Vec<String>` | Descriptions of any errors during replication. |
 | `last_seq` | `Seq` | The source sequence up to which replication completed. |
 | `warnings` | `Vec<String>` | Conditions that did not stop the replication (such as both databases reporting the same identity, which disables checkpoints). They do not affect `ok`. |
@@ -270,8 +271,11 @@ let (result, mut rx) = local.replicate_to_with_events(
 while let Ok(event) = rx.try_recv() {
     match event {
         ReplicationEvent::Active => println!("Replication started"),
-        ReplicationEvent::Change { docs_read, .. } => {
-            println!("Progress: {} docs read", docs_read);
+        ReplicationEvent::Change { docs_read, docs_written, .. } => {
+            println!("Progress: {} read, {} written", docs_read, docs_written);
+        }
+        ReplicationEvent::Denied { id, error, reason, .. } => {
+            println!("{} rejected ({}): {:?}", id, error, reason);
         }
         ReplicationEvent::Complete(result) => {
             println!("Done: {} written", result.docs_written);
@@ -288,14 +292,16 @@ while let Ok(event) = rx.try_recv() {
 
 | Variant | Description |
 |---------|-------------|
-| `Active` | Replication has started or resumed processing. |
-| `Change { docs_read }` | A batch of changes was processed. |
-| `Paused` | Waiting for more changes (live mode). |
-| `Complete(ReplicationResult)` | Replication finished (one-shot or one cycle in live mode). |
-| `Error(String)` | An error occurred during replication. |
+| `Active` | The replication started or, in live mode, found changes after a pause or an error. |
+| `Change { docs_read, docs_written, doc_write_failures, last_seq }` | A batch was written. The counters are totals since the replication started (a batch that is retried after a write failure counts again). `last_seq` is the end of the batch, or of the previous one if this one had a failure that stops the pass; it does not prove that the checkpoint was stored. |
+| `Denied { id, error, reason }` | The target rejected a document for good: `error` is `forbidden` or `unauthorized`, for example from a `validate_doc_update` or a plugin. The replication goes on; the rejection is also in `ReplicationResult::errors`. |
+| `CaughtUp { last_seq }` | Live mode: every change of the source up to `last_seq` was processed. Sent before `Paused`. |
+| `Paused` | Live mode: waiting for more changes. Sent once per catch-up; idle polls send nothing. |
+| `Complete(ReplicationResult)` | The replication ended. Sent once, at the end, also in live mode. |
+| `Error(String)` | A failure stopped the pass. A live replication with `retry` tries again; without it, a `Complete` with `ok: false` follows. |
 | `Warning(String)` | A condition that did not stop the replication, also listed in `ReplicationResult::warnings` (sent once per live session). |
 
-`ReplicationEvent` is `#[non_exhaustive]` (a `match` needs a `_` arm) and so is its `Change` variant (match it as `Change { docs_read, .. }`), so that events and fields can be added without a breaking release. See [API Stability](../reference/api-stability.md).
+`ReplicationEvent` is `#[non_exhaustive]` (a `match` needs a `_` arm) and so are its variants with fields (match them as `Change { docs_read, .. }`), so that events and fields can be added without a breaking release. See [API Stability](../reference/api-stability.md).
 
 ## Live (Continuous) Replication
 
@@ -317,11 +323,14 @@ let (mut rx, handle) = local.replicate_to_live(&remote, ReplicationOptions {
 tokio::spawn(async move {
     while let Some(event) = rx.recv().await {
         match event {
-            ReplicationEvent::Complete(r) => {
-                println!("Batch done: {} docs written", r.docs_written);
+            ReplicationEvent::Change { docs_written, .. } => {
+                println!("{} docs written so far", docs_written);
             }
-            ReplicationEvent::Paused => {
-                println!("Up to date, waiting for new changes...");
+            ReplicationEvent::CaughtUp { last_seq, .. } => {
+                println!("Up to date at {}, waiting for new changes...", last_seq);
+            }
+            ReplicationEvent::Complete(r) => {
+                println!("Stopped: {} docs written in total", r.docs_written);
             }
             ReplicationEvent::Error(msg) => {
                 eprintln!("Replication error: {}", msg);
@@ -345,7 +354,7 @@ The `ReplicationHandle` returned by `replicate_to_live()` controls the backgroun
 What a cancel leaves behind:
 
 - The batch in flight is abandoned. The checkpoint is written after the documents of each batch, so a new replication resumes from the last finished batch and loses nothing.
-- The last event is always one `Complete`. Its result covers the current (or else the last) pass and counts the batches that finished; the target may also hold documents of the abandoned batch. If the replication was retrying after an error, `ok` is `false` and `errors` has it.
+- The last event is always one `Complete`. Its counters are totals of the whole replication, up to the last finished batch, while `ok`, `errors` and `last_seq` describe the latest pass; the target may also hold documents of the abandoned batch. If the replication was retrying after an error, `ok` is `false` and `errors` has it.
 - A write that a **redb** target had already started still commits, maybe shortly after `Complete`, and the file stays open until then.
 
 **Drain the event receiver, or drop it.** The channel holds 64 events: while it is full, the replication pauses until you read some. A dropped receiver does not stop the replication, it only discards the events.

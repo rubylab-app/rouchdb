@@ -1424,7 +1424,7 @@ async fn live_pull_from_couchdb_delivers_later_writes() {
     assert!(
         wait_for(&mut rx, |e| matches!(
             e,
-            ReplicationEvent::Change { docs_read: 1, .. }
+            ReplicationEvent::Change { docs_read: 2, .. }
         ))
         .await
     );

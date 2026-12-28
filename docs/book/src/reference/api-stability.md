@@ -12,7 +12,7 @@ These enums are `#[non_exhaustive]`: new variants may be added in a minor releas
 |------|-----------------|
 | `RouchError` | New error conditions (for example a storage format that needs an upgrade). |
 | `ChangesEvent` | New lifecycle events of a changes stream. `Complete { last_seq, .. }` may gain fields. |
-| `ReplicationEvent` | New progress events. `Change { docs_read, .. }` may gain fields. |
+| `ReplicationEvent` | New progress events. `Change { docs_read, .. }`, `Denied { id, .. }` and `CaughtUp { last_seq, .. }` may gain fields. |
 | `ReplicationFilter` | CouchDB design-document filters, `_view` filters, ... |
 | `ReduceFn` | More CouchDB built-ins, such as `_approx_count_distinct`. |
 | `StaleOption` | CouchDB's newer `update=true/false/lazy` parameter. |

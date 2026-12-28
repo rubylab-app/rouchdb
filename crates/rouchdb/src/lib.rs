@@ -120,13 +120,13 @@ struct PluginAdapter {
     plugins: Vec<Arc<dyn Plugin>>,
 }
 
-/// The per-doc error a plugin rejection is reported as, if it is a
-/// rejection that retrying cannot fix.
-fn denial(error: &RouchError) -> Option<&'static str> {
+/// The per-doc error and reason a plugin rejection is reported as, if it is a
+/// rejection that retrying cannot fix; any other error is returned.
+fn denial(error: RouchError) -> Result<(&'static str, String)> {
     match error {
-        RouchError::Forbidden(_) | RouchError::BadRequest(_) => Some("forbidden"),
-        RouchError::Unauthorized => Some("unauthorized"),
-        _ => None,
+        RouchError::Forbidden(reason) | RouchError::BadRequest(reason) => Ok(("forbidden", reason)),
+        RouchError::Unauthorized => Ok(("unauthorized", error.to_string())),
+        _ => Err(error),
     }
 }
 
@@ -218,10 +218,10 @@ impl Adapter for PluginAdapter {
             }
             match outcome {
                 Ok(()) => accepted.push(doc),
-                Err(e) => match denial(&e) {
-                    Some(kind) => denied.push(DocResult::error(doc.id, kind, e.to_string())),
-                    None => return Err(e),
-                },
+                Err(e) => {
+                    let (kind, reason) = denial(e)?;
+                    denied.push(DocResult::error(doc.id, kind, reason));
+                }
             }
         }
 
