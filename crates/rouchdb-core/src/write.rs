@@ -352,7 +352,9 @@ fn reason(e: crate::error::RouchError) -> String {
 
 /// Parse a `_revisions` member (`{"start": N, "ids": [...]}`), rejecting
 /// what CouchDB rejects with the same reasons, and normalizing the ids.
-fn parse_revisions(revisions: &serde_json::Value) -> Result<(u64, Vec<String>), &'static str> {
+pub(crate) fn parse_revisions(
+    revisions: &serde_json::Value,
+) -> Result<(u64, Vec<String>), &'static str> {
     let obj = revisions
         .as_object()
         .ok_or("Bad special document member: _revisions")?;

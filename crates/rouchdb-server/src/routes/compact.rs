@@ -4,19 +4,24 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 
 use super::json_required;
+use crate::auth::User;
 use crate::error::{AppError, task_failed};
 use crate::state::AppState;
 
 /// POST /{db}/_compact — compact the database.
 ///
-/// Like CouchDB, the request must be sent as `application/json` (it has no
+/// Only for admins of the server or the database. Like CouchDB, the request must be sent as `application/json` (it has no
 /// body), otherwise it is a 415.
 pub async fn compact(
     State(state): State<AppState>,
+    user: User,
     Path(db): Path<String>,
     headers: HeaderMap,
 ) -> Result<Response, AppError> {
     let open = state.open_db(&db).await?;
+    if let Some(rejection) = user.db_admin_required(&state).await? {
+        return Ok(rejection);
+    }
     if let Some(rejection) = json_required(&headers) {
         return Ok(rejection);
     }

@@ -56,6 +56,8 @@ Types the library returns are `#[non_exhaustive]`. Their fields stay public, so 
 | `BulkGetDoc`, `BulkGetError` | `BulkGetDoc::ok(json)`, `BulkGetDoc::error(err)`, `BulkGetError::new(id, rev, error, reason)` |
 | `PurgeResponse` | `PurgeResponse::new(purge_seq, purged)` |
 | `ChangeNotice` | `ChangeNotice::new(seq, doc_id)`, `ChangeNotice::reset()` |
+| `UserContext` | `UserContext::new(name, roles)`, `UserContext::server_admin()`, `UserContext::anonymous()` |
+| `Validation` | `Validation::new(new, user, security)`, then set its fields |
 | `DocMetadata` | `DocMetadata::new(id, rev_tree, seq)` |
 | `FindResponse` | `FindResponse::new(docs)` |
 | `IndexInfo`, `IndexFields` | `IndexInfo::new(name, ddoc, fields)`, `IndexFields::new(fields)` |
@@ -64,7 +66,7 @@ Types the library returns are `#[non_exhaustive]`. Their fields stay public, so 
 | `BuiltIndex` | `build_index(..)`, `BuiltIndex::new(def)` |
 | `EmittedRow` | `EmittedRow::new(id, key, value)` |
 
-These are `#[non_exhaustive]` without a public constructor because only the library builds them: `PutResponse`, `RevInfo`, `ViewResult`, `ViewRow`, `ReplicationResult`, `PersistentViewIndex`, `Session`, `UserContext`, `PlannedWrite`, `LeafInfo`.
+These are `#[non_exhaustive]` without a public constructor because only the library builds them: `PutResponse`, `RevInfo`, `ViewResult`, `ViewRow`, `ReplicationResult`, `PersistentViewIndex`, `Session`, `PlannedWrite`, `LeafInfo`.
 
 See [Building Results](../guides/adapters.md#building-results) for a custom adapter.
 
@@ -95,7 +97,7 @@ Data you both build and read follows the same rule, and has constructors where t
 
 ## Low-level modules
 
-`rouchdb_core::rev_tree`, `merge`, `write`, `collation` and `json` are the building blocks of the bundled adapters. The revision tree types (`RevPath`, `RevNode`, `NodeOpts`) are plain data that adapters build and persist; they mirror the stored format and will be stabilized together with the on-disk format on the way to 1.0.
+`rouchdb_core::rev_tree`, `merge`, `write`, `validate`, `collation` and `json` are the building blocks of the bundled adapters. The revision tree types (`RevPath`, `RevNode`, `NodeOpts`) are plain data that adapters build and persist; they mirror the stored format and will be stabilized together with the on-disk format on the way to 1.0.
 
 ## Traits
 

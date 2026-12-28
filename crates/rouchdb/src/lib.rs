@@ -43,14 +43,15 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 
 // Re-export core types
-pub use rouchdb_core::adapter::{Adapter, ChangeNotice, ChangesWait};
+pub use rouchdb_core::adapter::{Adapter, ChangeNotice, ChangesWait, WriteOp};
 pub use rouchdb_core::document::*;
 pub use rouchdb_core::error::{Result, RouchError};
 pub use rouchdb_core::json::MAX_NESTING_DEPTH;
 pub use rouchdb_core::merge::{is_deleted, winning_rev};
+pub use rouchdb_core::validate::{Denial, DocValidator, UserContext, Validation, WriteContext};
 
 // Re-export adapters
-pub use rouchdb_adapter_http::auth::{AuthClient, Session, UserContext};
+pub use rouchdb_adapter_http::auth::{AuthClient, Session};
 pub use rouchdb_adapter_http::{HttpAdapter, HttpAdapterOptions};
 pub use rouchdb_adapter_memory::MemoryAdapter;
 pub use rouchdb_adapter_redb::{
@@ -107,6 +108,56 @@ pub trait Plugin: Send + Sync {
     async fn after_write(&self, _results: &[DocResult]) -> Result<()> {
         Ok(())
     }
+    /// A validator for the documents written to the database, the
+    /// counterpart of CouchDB's `validate_doc_update`. Asked for once, by
+    /// [`Database::with_plugin`].
+    ///
+    /// Unlike `before_write`, it runs inside the adapter for each document
+    /// just before it is stored, so it sees the revision that is really
+    /// replaced, also for the later documents of a batch and with concurrent
+    /// writers. It runs after the `before_write` of every plugin, and a
+    /// document it denies does not affect the others. See [`DocValidator`].
+    ///
+    /// Only the memory and redb adapters support it. On another adapter
+    /// (`http()` included) every write of a database with a validator is an
+    /// error.
+    ///
+    /// ```no_run
+    /// use rouchdb::{Database, Denial, DocValidator, Plugin, UserContext, Validation};
+    /// use std::sync::Arc;
+    ///
+    /// /// A locked document can only be changed by its owner.
+    /// struct Lock;
+    ///
+    /// impl DocValidator for Lock {
+    ///     fn validate(&self, write: &Validation<'_>) -> Result<(), Denial> {
+    ///         let Some(old) = write.old else { return Ok(()) };
+    ///         let owner = old.data["owner"].as_str();
+    ///         if old.data["locked"] == true && write.user.name.as_deref() != owner {
+    ///             return Err(Denial::Forbidden("locked by its owner".into()));
+    ///         }
+    ///         Ok(())
+    ///     }
+    /// }
+    ///
+    /// impl Plugin for Lock {
+    ///     fn name(&self) -> &str { "lock" }
+    ///
+    ///     fn validator(&self) -> Option<Arc<dyn DocValidator>> {
+    ///         Some(Arc::new(Lock))
+    ///     }
+    /// }
+    ///
+    /// # async fn example() -> rouchdb::Result<()> {
+    /// let db = Database::memory("mydb").with_plugin(Arc::new(Lock));
+    /// let bob = db.as_user(UserContext::new("bob", ["writer"]));
+    /// bob.put("doc1", serde_json::json!({"owner": "bob", "locked": true})).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    fn validator(&self) -> Option<Arc<dyn DocValidator>> {
+        None
+    }
     /// Called when the database is destroyed.
     async fn on_destroy(&self) -> Result<()> {
         Ok(())
@@ -115,9 +166,14 @@ pub trait Plugin: Send + Sync {
 
 /// Runs a database's plugins around writes that do not go through
 /// `Database::bulk_docs`: it is the adapter replication writes into.
+///
+/// It keeps the default [`Adapter::write`]: its writes always use its own
+/// context, so it refuses those of another user.
 struct PluginAdapter {
     inner: Arc<dyn Adapter>,
     plugins: Vec<Arc<dyn Plugin>>,
+    /// The user and the validators of the database.
+    ctx: WriteContext,
 }
 
 /// The per-doc error and reason a plugin rejection is reported as, if it is a
@@ -232,7 +288,11 @@ impl Adapter for PluginAdapter {
         let mut results = if accepted.is_empty() {
             Vec::new()
         } else {
-            self.inner.bulk_docs(accepted, opts.clone()).await?
+            let op = WriteOp::BulkDocs {
+                docs: accepted,
+                opts: opts.clone(),
+            };
+            self.inner.write(op, &self.ctx).await?
         };
         // CouchDB answers new_edits=false writes with only the failures;
         // report the rest as written so after_write sees every doc.
@@ -283,10 +343,14 @@ impl Adapter for PluginAdapter {
             atts.insert(att_id.to_string(), attachment);
         })
         .await?;
-        let result = self
-            .inner
-            .put_attachment(doc_id, att_id, rev, data, content_type)
-            .await?;
+        let op = WriteOp::PutAttachment {
+            doc_id: doc_id.to_string(),
+            att_id: att_id.to_string(),
+            rev: rev.to_string(),
+            data,
+            content_type: content_type.to_string(),
+        };
+        let result = first_result(self.inner.write(op, &self.ctx).await?)?;
         for plugin in &self.plugins {
             plugin.after_write(std::slice::from_ref(&result)).await?;
         }
@@ -307,7 +371,12 @@ impl Adapter for PluginAdapter {
             atts.remove(att_id);
         })
         .await?;
-        let result = self.inner.remove_attachment(doc_id, att_id, rev).await?;
+        let op = WriteOp::RemoveAttachment {
+            doc_id: doc_id.to_string(),
+            att_id: att_id.to_string(),
+            rev: rev.to_string(),
+        };
+        let result = first_result(self.inner.write(op, &self.ctx).await?)?;
         for plugin in &self.plugins {
             plugin.after_write(std::slice::from_ref(&result)).await?;
         }
@@ -369,6 +438,8 @@ pub struct Database {
     remote: Option<Arc<HttpAdapter>>,
     indexes: Arc<RwLock<MangoIndexes>>,
     plugins: Vec<Arc<dyn Plugin>>,
+    /// Who writes, and the validators of the plugins.
+    ctx: WriteContext,
 }
 
 /// Local Mango indexes, ordered by name and then by design document.
@@ -464,6 +535,7 @@ impl Database {
             remote: None,
             indexes: Arc::default(),
             plugins: Vec::new(),
+            ctx: WriteContext::trusted(),
         }
     }
 
@@ -511,6 +583,7 @@ impl Database {
             remote: None,
             indexes: Arc::default(),
             plugins: Vec::new(),
+            ctx: WriteContext::trusted(),
         })
     }
 
@@ -536,6 +609,7 @@ impl Database {
             remote: Some(adapter),
             indexes: Arc::default(),
             plugins: Vec::new(),
+            ctx: WriteContext::trusted(),
         }
     }
 
@@ -546,29 +620,59 @@ impl Database {
             remote: None,
             indexes: Arc::default(),
             plugins: Vec::new(),
+            ctx: WriteContext::trusted(),
         }
     }
 
     /// Add a plugin to this database.
     pub fn with_plugin(mut self, plugin: Arc<dyn Plugin>) -> Self {
+        if let Some(validator) = plugin.validator() {
+            self.ctx = self.ctx.with_validator(validator);
+        }
         self.plugins.push(plugin);
         self
     }
 
+    /// A handle to the same database (data, indexes and plugins) whose
+    /// writes are made by `user`. Cheap to create, for example per request.
+    ///
+    /// Validators see this user, and only a server admin or an admin in the
+    /// security document can write design documents. Without `as_user`, the
+    /// user is [`UserContext::server_admin`].
+    ///
+    /// Nothing else is checked: any handle can read every document, and
+    /// call `put_security`, `purge`, `compact` and `destroy`. As with
+    /// validators, writes on behalf of another user than a server admin need
+    /// the memory or the redb adapter.
+    pub fn as_user(&self, user: UserContext) -> Database {
+        Self {
+            adapter: self.adapter.clone(),
+            remote: self.remote.clone(),
+            indexes: self.indexes.clone(),
+            plugins: self.plugins.clone(),
+            ctx: self.ctx.clone().with_user(user),
+        }
+    }
+
     /// Get a reference to the underlying adapter.
+    ///
+    /// It is the low-level access: what is written through it runs no
+    /// plugins and no validators, as a server admin.
     pub fn adapter(&self) -> &dyn Adapter {
         self.adapter.as_ref()
     }
 
     /// The adapter writes from outside `bulk_docs` (replication, attachment
-    /// updates) go through, so they run this database's plugins.
+    /// updates) go through, so they run this database's plugins and
+    /// validators.
     fn plugin_adapter(&self) -> Arc<dyn Adapter> {
-        if self.plugins.is_empty() {
+        if self.plugins.is_empty() && self.ctx.is_trusted() {
             self.adapter.clone()
         } else {
             Arc::new(PluginAdapter {
                 inner: self.adapter.clone(),
                 plugins: self.plugins.clone(),
+                ctx: self.ctx.clone(),
             })
         }
     }
@@ -704,15 +808,23 @@ impl Database {
     }
 
     /// Write multiple documents at once.
+    ///
+    /// With `new_edits: false`, plugins run as for replicated documents (see
+    /// [`Plugin::before_write`]): their changes are ignored, and a document
+    /// they reject is reported as denied while the others are written.
     pub async fn bulk_docs(
         &self,
         mut docs: Vec<Document>,
         opts: BulkDocsOptions,
     ) -> Result<Vec<DocResult>> {
+        if !opts.new_edits {
+            return self.plugin_adapter().bulk_docs(docs, opts).await;
+        }
         for plugin in &self.plugins {
             plugin.before_write(&mut docs).await?;
         }
-        let results = self.adapter.bulk_docs(docs, opts).await?;
+        let op = WriteOp::BulkDocs { docs, opts };
+        let results = self.adapter.write(op, &self.ctx).await?;
         for plugin in &self.plugins {
             plugin.after_write(&results).await?;
         }
@@ -3093,6 +3205,7 @@ mod tests {
         PluginAdapter {
             inner: spy.clone(),
             plugins,
+            ctx: WriteContext::trusted(),
         }
     }
 

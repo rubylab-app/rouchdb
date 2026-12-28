@@ -71,6 +71,11 @@ pub trait Adapter: Send + Sync {
 
     // Methods with default implementations:
 
+    async fn write(&self, op: WriteOp, ctx: &WriteContext) -> Result<Vec<DocResult>> {
+        /* default: bulk_docs, put_attachment or remove_attachment,
+           or an error if `ctx` requires a check */
+    }
+
     fn subscribe(&self) -> Option<tokio::sync::broadcast::Receiver<ChangeNotice>> { None }
 
     async fn wait_for_changes(&self, opts: ChangesOptions) -> Result<ChangesWait> {
@@ -188,6 +193,8 @@ This distinction is critical for correct replication behavior. When documents ar
 - It returns `ChangesWait::Changed` when the feed has something after `opts.since`, and `ChangesWait::TimedOut` when nothing came up for a while. The replication then reads the feed again, so a `Changed` too many does no harm.
 - Only `since`, `doc_ids` and `selector` of the options count.
 - The default returns `ChangesWait::Unsupported`: the source is read every `poll_interval`. The same happens after an error (an error of a wait does not end the replication) or an answer without changes in less than 5 seconds. After three errors in a row, the source is polled for 5 minutes before the next wait.
+
+<a id="validated-writes"></a>**`write` (optional):** writes for a user, checked by [validators](../guides/plugins.md#validators). `WriteOp` is a `bulk_docs`, `put_attachment` or `remove_attachment` with its arguments, and `WriteContext` has the user and the validators. The default calls the method that the operation names if there is nothing to check (`ctx.is_trusted()`: a server admin and no validators), and returns a `BadRequest` otherwise, so an adapter that does not know about validators never skips them. The memory and redb adapters implement it: between planning a write and storing it, in the same lock or transaction, they call `WriteGuard::check` of `rouchdb_core::validate`. An adapter for a remote database should keep the default.
 
 **Dropped futures:** any method may be cancelled by dropping its future midway, as a cancelled live replication or a `tokio::time::timeout` does. The database must stay consistent: a write is then either stored completely or not at all, and may still finish in the background.
 

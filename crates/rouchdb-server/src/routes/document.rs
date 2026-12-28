@@ -10,6 +10,7 @@ use rouchdb_core::error::RouchError;
 
 use super::set_location;
 
+use crate::auth::User;
 use crate::error::AppError;
 use crate::state::AppState;
 
@@ -224,12 +225,14 @@ async fn get_open_revs(
 /// PUT /{db}/{docid} — create or update a document.
 pub async fn put_doc(
     State(state): State<AppState>,
+    user: User,
     Path((db, docid)): Path<(String, String)>,
     Query(query): Query<DeleteDocQuery>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, AppError> {
     let _open = state.open_db(&db).await?;
+    let database = user.database(&state);
     let mut body = serde_json::Value::Object(super::json_object_body(&body)?);
 
     // Honor a `_deleted: true` body (CouchDB delete-via-PUT).
@@ -249,8 +252,8 @@ pub async fn put_doc(
         obj.remove("_rev");
     }
     let result = match rev {
-        Some(rev) => state.db.update(&docid, &rev, body).await,
-        None => state.db.put(&docid, body).await,
+        Some(rev) => database.update(&docid, &rev, body).await,
+        None => database.put(&docid, body).await,
     };
     let result = match result {
         // Only an edit of a given revision can miss its document: editing a
@@ -291,16 +294,18 @@ pub async fn put_doc(
 /// DELETE /{db}/{docid} — delete a document.
 pub async fn delete_doc(
     State(state): State<AppState>,
+    user: User,
     Path((db, docid)): Path<(String, String)>,
     Query(query): Query<DeleteDocQuery>,
     headers: HeaderMap,
 ) -> Result<Response, AppError> {
     let _open = state.open_db(&db).await?;
+    let database = user.database(&state);
 
     // Without any revision CouchDB reports a conflict.
     let rev = resolve_rev(query.rev, None, &headers)?.ok_or(AppError(RouchError::Conflict))?;
 
-    let result = match state.db.remove(&docid, &rev).await {
+    let result = match database.remove(&docid, &rev).await {
         Err(RouchError::NotFound(_)) => {
             return Err(AppError(RouchError::NotFound("missing".into())));
         }

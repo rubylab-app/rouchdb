@@ -8,6 +8,7 @@ use serde::Deserialize;
 use super::document::{GetDocQuery, etag_header, get_doc, resolve_rev};
 use super::set_location;
 
+use crate::auth::User;
 use crate::error::AppError;
 use crate::state::AppState;
 
@@ -30,12 +31,14 @@ pub async fn get_design(
 /// PUT /{db}/_design/{ddoc} — create or update a design document.
 pub async fn put_design(
     State(state): State<AppState>,
+    user: User,
     Path((db, ddoc)): Path<(String, String)>,
     Query(query): Query<DesignDeleteQuery>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, AppError> {
     let _open = state.open_db(&db).await?;
+    let database = user.database(&state);
     let mut obj = super::json_object_body(&body)?;
 
     // Parse the body as a design document (which keeps every member),
@@ -57,7 +60,7 @@ pub async fn put_design(
         ))
     })?;
 
-    let result = super::write_result(state.db.put_design(design).await?)?;
+    let result = super::write_result(database.put_design(design).await?)?;
 
     let mut resp = (
         super::put_status(deleted),
@@ -78,17 +81,19 @@ pub async fn put_design(
 /// DELETE /{db}/_design/{ddoc} — delete a design document.
 pub async fn delete_design(
     State(state): State<AppState>,
+    user: User,
     Path((db, ddoc)): Path<(String, String)>,
     Query(query): Query<DesignDeleteQuery>,
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let _open = state.open_db(&db).await?;
+    let database = user.database(&state);
 
     // Without any revision CouchDB reports a conflict.
     let rev = resolve_rev(query.rev, None, &headers)?
         .ok_or(AppError(rouchdb_core::error::RouchError::Conflict))?;
 
-    let result = state.db.delete_design(&ddoc, &rev).await?;
+    let result = database.delete_design(&ddoc, &rev).await?;
     Ok(Json(serde_json::json!({
         "ok": result.ok,
         "id": result.id,

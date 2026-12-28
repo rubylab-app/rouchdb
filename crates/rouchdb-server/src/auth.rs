@@ -1,8 +1,10 @@
 use std::collections::HashMap;
+use std::convert::Infallible;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use axum::extract::{Request, State};
+use axum::extract::{FromRequestParts, Request, State};
+use axum::http::request::Parts;
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -11,7 +13,9 @@ use base64::Engine;
 // advance it to exercise session expiry.
 use tokio::time::Instant;
 
+use crate::error::AppError;
 use crate::state::AppState;
+use rouchdb::{Database, UserContext};
 
 /// Name of the session cookie, matching CouchDB.
 pub const SESSION_COOKIE: &str = "AuthSession";
@@ -285,10 +289,24 @@ fn is_public(method: &Method, path: &str) -> bool {
 /// and every non-public request that does not carry valid credentials
 /// (Basic auth or session cookie).
 ///
+/// The handlers find the user in the request extensions, as a
+/// [`UserContext`]: the configured admin, or a server admin when there are no
+/// credentials. An application that embeds the router can authenticate other
+/// users by adding a layer that inserts one; such a request is not checked
+/// here. The server applies the user's rights to writes and to the
+/// administrative routes, but not to reads: it does not enforce the `members`
+/// of the security document.
+///
 /// A request authenticated by its session cookie gets the cookie back with a
 /// fresh `Max-Age`, so an active session is not dropped by the browser.
-pub async fn require_auth(State(state): State<AppState>, req: Request, next: Next) -> Response {
+pub async fn require_auth(State(state): State<AppState>, mut req: Request, next: Next) -> Response {
+    // Only a middleware around this one can have set it, since clients have
+    // no access to the extensions: it already authenticated the request.
+    if req.extensions().get::<UserContext>().is_some() {
+        return next.run(req).await;
+    }
     let Some(auth) = state.auth.as_deref() else {
+        req.extensions_mut().insert(UserContext::server_admin());
         return next.run(req).await;
     };
     if session_cookie(req.headers()).is_some_and(|v| !v.is_empty() && is_malformed_session(v)) {
@@ -312,7 +330,10 @@ pub async fn require_auth(State(state): State<AppState>, req: Request, next: Nex
         AuthOutcome::Anonymous => {
             return unauthorized("You are not authorized to access this db.");
         }
-        AuthOutcome::Admin => {}
+        AuthOutcome::Admin => {
+            let user = UserContext::new(auth.username(), ["_admin"]);
+            req.extensions_mut().insert(user);
+        }
     }
 
     // Basic credentials take precedence over the cookie in `authenticate`.
@@ -329,6 +350,51 @@ pub async fn require_auth(State(state): State<AppState>, req: Request, next: Nex
         resp.headers_mut().insert(header::SET_COOKIE, cookie);
     }
     resp
+}
+
+/// The user of a request, as [`require_auth`] found it.
+pub struct User(pub UserContext);
+
+impl<S: Sync> FromRequestParts<S> for User {
+    type Rejection = Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Infallible> {
+        let user = parts.extensions.get::<UserContext>().cloned();
+        Ok(User(user.unwrap_or_else(UserContext::anonymous)))
+    }
+}
+
+impl User {
+    /// The database, with this user as the writer.
+    pub fn database(&self, state: &AppState) -> Database {
+        state.db.as_user(self.0.clone())
+    }
+
+    /// The 401 for a user who is neither a server admin nor an admin of the
+    /// database, or `None`.
+    pub async fn db_admin_required(&self, state: &AppState) -> Result<Option<Response>, AppError> {
+        let allowed =
+            self.0.is_server_admin() || self.0.is_db_admin(&state.db.get_security().await?);
+        Ok((!allowed).then(|| unauthorized("You are not a server or db admin.")))
+    }
+}
+
+/// Extractor that refuses the request with a 401 unless its user is a server
+/// admin. Make it the first argument of a handler: like CouchDB, the check
+/// comes before looking at the database or at the body.
+pub struct ServerAdmin;
+
+impl<S: Sync> FromRequestParts<S> for ServerAdmin {
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Response> {
+        let Ok(User(user)) = User::from_request_parts(parts, state).await;
+        if user.is_server_admin() {
+            Ok(ServerAdmin)
+        } else {
+            Err(unauthorized("You are not a server admin."))
+        }
+    }
 }
 
 pub fn unauthorized(reason: &str) -> Response {

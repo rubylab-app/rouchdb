@@ -237,8 +237,10 @@ The defaults are meant for local development: the server listens on
   `X-Content-Type-Options: nosniff`, and attachments are served with
   `Content-Security-Policy: sandbox`, so an uploaded HTML page or script
   cannot run on the server's origin.
-- **Not covered.** Per-database `_security` members and admins are stored but
-  not enforced: with `--admin`, the admin is the only user.
+- **Not covered.** With `--admin`, the admin is the only user, so the
+  `_security` members and admins have no effect. The members are never
+  enforced; the admins are, for users that an
+  [embedding application](../guides/plugins.md#users) supplies.
 
 #### Behind a reverse proxy
 

@@ -315,6 +315,7 @@ The returned `Partition` supports `get()`, `put()`, `all_docs()`, and `find()`. 
 | Method | Signature | Description |
 |--------|-----------|-------------|
 | `with_plugin` | `fn with_plugin(self, plugin: Arc<dyn Plugin>) -> Self` | Register a plugin that hooks into the document lifecycle. Consumes and returns `self` (builder pattern). |
+| `as_user` | `fn as_user(&self, user: UserContext) -> Database` | A handle to the same database whose writes are made by `user`. The default user is the server admin. See [Users](../guides/plugins.md#users). |
 
 See the [Plugins](../guides/plugins.md) guide for details.
 

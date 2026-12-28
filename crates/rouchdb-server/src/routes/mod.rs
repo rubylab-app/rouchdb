@@ -27,6 +27,7 @@ use rouchdb_core::error::RouchError;
 
 use crate::error::AppError;
 use crate::state::AppState;
+use rouchdb_core::validate::denied_error;
 
 /// Parse a PUT body as a JSON object whatever its Content-Type, as CouchDB
 /// does (`curl -X PUT -d '{...}'` sends `application/x-www-form-urlencoded`).
@@ -125,6 +126,9 @@ pub(crate) fn put_status(deleted: bool) -> StatusCode {
 pub(crate) fn write_result(result: rouchdb::DocResult) -> Result<rouchdb::DocResult, AppError> {
     if result.ok {
         return Ok(result);
+    }
+    if let Some(denied) = denied_error(&result) {
+        return Err(AppError(denied));
     }
     Err(AppError(match result.error.as_deref() {
         Some("conflict") => RouchError::Conflict,

@@ -6,6 +6,7 @@ use rouchdb_core::error::RouchError;
 use serde_json::json;
 
 use super::set_location;
+use crate::auth::{ServerAdmin, User};
 use crate::error::{AppError, task_failed};
 use crate::extract::JsonBody;
 use crate::state::{AppState, db_not_found};
@@ -48,6 +49,7 @@ pub async fn get_db_info(
 /// after a `DELETE /{db}` (201, the database is back and empty); otherwise it
 /// is CouchDB's 412 `file_exists`. Other names cannot be created.
 pub async fn put_db(
+    _: ServerAdmin,
     State(state): State<AppState>,
     Path(db): Path<String>,
     headers: HeaderMap,
@@ -83,6 +85,7 @@ pub async fn put_db(
 /// With `?rev` it is a 400, as in CouchDB: such a request usually comes from
 /// a document delete whose id is empty.
 pub async fn delete_db(
+    _: ServerAdmin,
     State(state): State<AppState>,
     Path(db): Path<String>,
     Query(query): Query<Vec<(String, String)>>,
@@ -120,13 +123,15 @@ pub async fn delete_db(
 /// POST /{db} — create a new document with auto-generated ID.
 pub async fn post_doc(
     State(state): State<AppState>,
+    user: User,
     Path(db): Path<String>,
     headers: HeaderMap,
     JsonBody(body): JsonBody<serde_json::Value>,
 ) -> Result<Response, AppError> {
     let _open = state.open_db(&db).await?;
+    let database = user.database(&state);
 
-    let result = state.db.post(body).await?;
+    let result = database.post(body).await?;
     let mut resp = (
         StatusCode::CREATED,
         Json(json!({

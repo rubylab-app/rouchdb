@@ -11,6 +11,7 @@ use rouchdb_core::error::RouchError;
 
 use super::document::{check_rev_format, get_or_not_found, resolve_rev};
 use super::set_location;
+use crate::auth::User;
 use crate::error::{AppError, couch_error};
 use crate::state::AppState;
 
@@ -111,12 +112,14 @@ pub async fn get_attachment(
 /// CouchDB; on an existing document that is a conflict.
 pub async fn put_attachment(
     State(state): State<AppState>,
+    user: User,
     Path((db, docid, attname)): Path<(String, String, String)>,
     Query(query): Query<AttachmentQuery>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, AppError> {
     let _open = state.open_db(&db).await?;
+    let database = user.database(&state);
 
     let content_type = headers
         .get("content-type")
@@ -128,8 +131,7 @@ pub async fn put_attachment(
             // Checked first, as in CouchDB: a malformed revision is a 400
             // even when the document does not exist.
             check_rev_format(Some(&rev))?;
-            let result = state
-                .db
+            let result = database
                 .put_attachment(&docid, &attname, &rev, body.to_vec(), content_type)
                 .await;
             match result {
@@ -157,8 +159,7 @@ pub async fn put_attachment(
                 data: serde_json::json!({}),
                 attachments: HashMap::from([(attname.clone(), attachment)]),
             };
-            let mut results = state
-                .db
+            let mut results = database
                 .bulk_docs(vec![doc], BulkDocsOptions::new())
                 .await?;
             let result = results.pop().ok_or(AppError(RouchError::Conflict))?;
@@ -182,17 +183,19 @@ pub async fn put_attachment(
 /// DELETE /{db}/{docid}/{attname}?rev=... — delete an attachment.
 pub async fn delete_attachment(
     State(state): State<AppState>,
+    user: User,
     Path((db, docid, attname)): Path<(String, String, String)>,
     Query(query): Query<AttachmentQuery>,
     headers: HeaderMap,
 ) -> Result<Response, AppError> {
     let _open = state.open_db(&db).await?;
+    let database = user.database(&state);
 
     // Without any revision CouchDB reports a conflict.
     let rev = resolve_rev(query.rev, None, &headers)?.ok_or(AppError(RouchError::Conflict))?;
     check_rev_format(Some(&rev))?;
 
-    let result = match state.db.remove_attachment(&docid, &attname, &rev).await {
+    let result = match database.remove_attachment(&docid, &attname, &rev).await {
         Err(RouchError::NotFound(_) | RouchError::Conflict)
             if rev_is_unknown(&state, &docid, &rev).await =>
         {

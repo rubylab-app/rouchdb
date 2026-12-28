@@ -15,6 +15,8 @@ This project follows [Semantic Versioning](https://semver.org/). Since we are pr
 - **`Database::delete_index_in(ddoc, name)`** ([#41](https://github.com/rubylab-app/rouchdb/issues/41)) deletes the Mango index of one design document, on local and HTTP databases.
 - **`rouchdb-server` reports running compactions** ([#59](https://github.com/rubylab-app/rouchdb/issues/59)) in `GET /_active_tasks` and as `compact_running` in `GET /{db}`; they always said that nothing was running. Only compactions are listed, without progress.
 - **More detailed replication events** ([#58](https://github.com/rubylab-app/rouchdb/issues/58)): `ReplicationEvent::Change` has `docs_written`, `doc_write_failures` and `last_seq`; the new `Denied { id, error, reason }` reports a document that the target rejected, and `CaughtUp { last_seq }` the position when a live replication has nothing left to copy. `ReplicationResult` has `doc_write_failures`.
+- **Write validators, like CouchDB's `validate_doc_update`** ([#55](https://github.com/rubylab-app/rouchdb/issues/55)). `Plugin::validator` returns a `DocValidator`, which sees the new document, the stored revision it replaces, the user and the security document, and accepts or denies each document. It runs in the write lock or transaction of the memory and redb adapters, so neither a batch nor a concurrent write can get around it, as they could with a `before_write` that reads the database. Other adapters refuse the writes of a database with a validator, through the new `Adapter::write`. See [Validators](docs/book/src/guides/plugins.md#validators).
+- **`Database::as_user(user)`** ([#55](https://github.com/rubylab-app/rouchdb/issues/55)): a handle whose writes are made by a `UserContext`, which now lives in `rouchdb-core` and has constructors. Only admins can write design documents through it. An application that embeds the router of `rouchdb-server` can supply the user of each request, and the server then requires admin rights for creating, deleting, purging and compacting the database and for `PUT /{db}/_security`.
 
 ### Changed
 
@@ -31,6 +33,7 @@ This project follows [Semantic Versioning](https://semver.org/). Since we are pr
   - A live replication that ends because of an error sends a `Complete` with `ok: false` and the error.
   - The reason of a plugin rejection is the plugin's message, without the kind of error (`forbidden: `).
 - **Live replication from CouchDB waits for changes with long polls** ([#57](https://github.com/rubylab-app/rouchdb/issues/57)) instead of asking every `poll_interval`: a change is copied at once, and an idle replication sends a few requests per minute instead of two per second. It falls back to polling when those requests fail. Adapters can implement the new `Adapter::wait_for_changes`; `HttpAdapterOptions::longpoll: false` keeps the old behavior.
+- **`bulk_docs` with `new_edits: false` runs plugins as a replication does** ([#55](https://github.com/rubylab-app/rouchdb/issues/55)), also through `POST /{db}/_bulk_docs`: the changes of `before_write` are ignored instead of being stored under the source's revision, and a rejected document no longer fails the whole batch.
 
 ### Fixed
 
