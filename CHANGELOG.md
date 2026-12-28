@@ -10,6 +10,7 @@ This project follows [Semantic Versioning](https://semver.org/). Since we are pr
 
 ### Added
 
+- **`AllDocsOptions::attachments` and `ChangesOptions::attachments`** ([#76](https://github.com/rubylab-app/rouchdb/issues/76)) include the data of the attachments in the documents of `include_docs`. `rouchdb-server` accepts `attachments=true` in `_all_docs` and `_changes`, which it ignored.
 - **`DbInfo::purge_seq`** ([#50](https://github.com/rubylab-app/rouchdb/issues/50)): `Database::info()` reports the purge sequence of the memory, redb and HTTP adapters, and so does `rouchdb info`. It is an `Option<Seq>`, `None` for an adapter that does not report one; custom adapters set it with `DbInfo::with_purge_seq`. Treat the value as opaque: it tells that something was purged, not how much.
 - **`rouchdb-cli` is published on crates.io**: `cargo install rouchdb-cli` installs the `rouchdb` command-line tool (including `rouchdb migrate`) without cloning the repository. It has its own crate README and follows the workspace version. `rouchdb-server`, `rouchdb-bench` and `rouchdb-compat-tests` stay unpublished.
 - **`Database::delete_index_in(ddoc, name)`** ([#41](https://github.com/rubylab-app/rouchdb/issues/41)) deletes the Mango index of one design document, on local and HTTP databases.
@@ -42,6 +43,7 @@ This project follows [Semantic Versioning](https://semver.org/). Since we are pr
 
 ### Fixed
 
+- **Documents embedded in other responses list their attachments** ([#76](https://github.com/rubylab-app/rouchdb/issues/76)). `all_docs` and `changes` with `include_docs`, `find` and view rows left `_attachments` out on the memory and redb adapters, and so did `_all_docs`, `_changes` and `_find` in `rouchdb-server`. They now have the stubs, as in CouchDB, and map functions and Mango selectors see them too. To store such a document in another database, read it with `attachments: true`: a stub is refused where the attachment does not exist.
 - **Editing a revision of generation `u64::MAX` no longer overflows** ([#43](https://github.com/rubylab-app/rouchdb/issues/43)). A made-up or replicated revision of that generation caused a panic in debug builds and a wrapped generation in release builds. An edit of a stored one is now a `bad_request` ("Revision generation limit reached"), an unknown one is a `conflict`, and the other documents of a `_bulk_docs` are written. Such a document can still be read, replicated and purged.
 - **`AuthClient::logout` reports a rejected request** ([#52](https://github.com/rubylab-app/rouchdb/issues/52)). It returned `Ok(())` for any HTTP response, although after a 401 or a 503 the client keeps sending the session cookie. `get_session` also maps error statuses (`Unauthorized`, `Forbidden`, ...) instead of failing to decode their body.
 - **Network errors of the HTTP adapter name their cause** ([#53](https://github.com/rubylab-app/rouchdb/issues/53)): connection refused, DNS, TLS, timeout or a dropped connection, instead of only `error sending request for url (...)`. This also reaches replication events and results, and the CLI. The text is for diagnosis: it varies with the platform and is not a stable format.

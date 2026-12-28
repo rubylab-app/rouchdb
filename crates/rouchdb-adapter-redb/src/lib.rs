@@ -886,13 +886,19 @@ fn attachment_edit_error(result: DocResult) -> RouchError {
     }
 }
 
-/// Build a document JSON body (`_id`, `_rev`, ...) from a stored revision.
-fn stored_doc_json(
+/// Build a document JSON body (`_id`, `_rev`, `_attachments`, ...) from a
+/// stored revision. Attachments carry their data, read from `blobs`, or are
+/// stubs without it.
+fn stored_doc_json<T>(
     doc_id: &str,
     rev_str: &str,
     rd: RevDataRecord,
     winner_deleted: bool,
-) -> serde_json::Map<String, serde_json::Value> {
+    blobs: Option<&T>,
+) -> Result<serde_json::Map<String, serde_json::Value>>
+where
+    T: ReadableTable<&'static str, &'static [u8]>,
+{
     let mut obj = match rd.data {
         serde_json::Value::Object(m) => m,
         _ => serde_json::Map::new(),
@@ -905,7 +911,18 @@ fn stored_doc_json(
     if winner_deleted {
         obj.insert("_deleted".into(), serde_json::Value::Bool(true));
     }
-    obj
+    if !rd.attachments.is_empty() {
+        let mut atts = serde_json::Map::new();
+        for (name, meta) in records_to_meta(&rd.attachments) {
+            let data = match blobs {
+                Some(table) => load_blob(table, &meta.digest)?,
+                None => None,
+            };
+            atts.insert(name, meta.to_json(data.as_deref()));
+        }
+        obj.insert("_attachments".into(), serde_json::Value::Object(atts));
+    }
+    Ok(obj)
 }
 
 #[async_trait]
@@ -1238,6 +1255,8 @@ impl Inner {
         let read_txn = db_err!(self.db.begin_read())?;
         let doc_table = db_err!(read_txn.open_table(DOC_TABLE))?;
         let rev_table = db_err!(read_txn.open_table(REV_DATA_TABLE))?;
+        let att_table = db_err!(read_txn.open_table(ATTACHMENT_TABLE))?;
+        let blobs = opts.attachments.then_some(&att_table);
 
         let mut rows = Vec::new();
         let meta = read_meta(&db_err!(read_txn.open_table(META_TABLE))?)?;
@@ -1259,7 +1278,7 @@ impl Inner {
                 let rev_str = winner.to_string();
                 match load_rev_data(&rev_table, doc_id, &rev_str)? {
                     Some(rd) => {
-                        let mut obj = stored_doc_json(doc_id, &rev_str, rd, false);
+                        let mut obj = stored_doc_json(doc_id, &rev_str, rd, false, blobs)?;
                         // Embed _conflicts when requested, matching the memory
                         // adapter and CouchDB.
                         if opts.conflicts {
@@ -1390,6 +1409,8 @@ impl Inner {
         let changes_table = db_err!(read_txn.open_table(CHANGES_TABLE))?;
         let doc_table = db_err!(read_txn.open_table(DOC_TABLE))?;
         let rev_table = db_err!(read_txn.open_table(REV_DATA_TABLE))?;
+        let att_table = db_err!(read_txn.open_table(ATTACHMENT_TABLE))?;
+        let blobs = opts.attachments.then_some(&att_table);
 
         let mut results = Vec::new();
 
@@ -1428,14 +1449,16 @@ impl Inner {
                 .unwrap_or_default();
 
             let doc = if opts.include_docs && !rev_str.is_empty() {
-                load_rev_data(&rev_table, &change.doc_id, &rev_str)?.map(|rd| {
-                    serde_json::Value::Object(stored_doc_json(
+                match load_rev_data(&rev_table, &change.doc_id, &rev_str)? {
+                    Some(rd) => Some(serde_json::Value::Object(stored_doc_json(
                         &change.doc_id,
                         &rev_str,
                         rd,
                         change.deleted,
-                    ))
-                })
+                        blobs,
+                    )?)),
+                    None => None,
+                }
             } else {
                 None
             };
@@ -1538,8 +1561,10 @@ impl Inner {
             let bulk_doc = match found {
                 Some((tree, rev_str, rd)) => {
                     let deleted = rd.deleted;
-                    let atts = rd.attachments.clone();
-                    let mut obj = stored_doc_json(&item.id, &rev_str, rd, deleted);
+                    // With the attachments' data, so replication carries
+                    // their bytes end-to-end.
+                    let mut obj =
+                        stored_doc_json(&item.id, &rev_str, rd, deleted, Some(&att_table))?;
 
                     // Include _revisions for replication
                     if let Ok((pos, ref hash)) = parse_rev(&rev_str)
@@ -1552,17 +1577,6 @@ impl Inner {
                                 "ids": ancestry
                             }),
                         );
-                    }
-
-                    // Include inline attachments so replication carries
-                    // their bytes end-to-end.
-                    if !atts.is_empty() {
-                        let mut att_map = serde_json::Map::new();
-                        for (name, meta) in records_to_meta(&atts) {
-                            let bytes = load_blob(&att_table, &meta.digest)?;
-                            att_map.insert(name, meta.to_json(bytes.as_deref()));
-                        }
-                        obj.insert("_attachments".into(), serde_json::Value::Object(att_map));
                     }
 
                     BulkGetDoc::ok(serde_json::Value::Object(obj))

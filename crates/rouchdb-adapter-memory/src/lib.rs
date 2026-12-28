@@ -53,6 +53,40 @@ impl StoredDoc {
             rev: Some(rev.clone()),
         })
     }
+
+    /// The JSON body (`_id`, `_rev`, `_attachments`, ...) of the document at
+    /// `rev`, or `None` if it is not stored. Attachments carry their data,
+    /// read from `blobs`, or are stubs without it.
+    fn json(
+        &self,
+        id: &str,
+        rev: &str,
+        deleted: bool,
+        blobs: Option<&HashMap<String, Vec<u8>>>,
+    ) -> Option<serde_json::Map<String, serde_json::Value>> {
+        let mut obj = match self.rev_data.get(rev)? {
+            serde_json::Value::Object(m) => m.clone(),
+            _ => serde_json::Map::new(),
+        };
+        obj.insert("_id".into(), serde_json::Value::String(id.to_string()));
+        obj.insert("_rev".into(), serde_json::Value::String(rev.to_string()));
+        if deleted {
+            obj.insert("_deleted".into(), serde_json::Value::Bool(true));
+        }
+        if let Some(atts) = self.rev_attachments.get(rev)
+            && !atts.is_empty()
+        {
+            let atts = atts
+                .iter()
+                .map(|(name, meta)| {
+                    let data = blobs.and_then(|blobs| blobs.get(&meta.digest));
+                    (name.clone(), meta.to_json(data.map(Vec::as_slice)))
+                })
+                .collect();
+            obj.insert("_attachments".into(), serde_json::Value::Object(atts));
+        }
+        Some(obj)
+    }
 }
 
 #[derive(Debug)]
@@ -441,6 +475,7 @@ impl Adapter for MemoryAdapter {
 
     async fn all_docs(&self, opts: AllDocsOptions) -> Result<AllDocsResponse> {
         let inner = self.inner.read().await;
+        let blobs = opts.attachments.then_some(&inner.attachments);
 
         // If specific keys are requested, use those (in request order,
         // reversed for descending, like CouchDB); otherwise every id, sorted.
@@ -501,13 +536,7 @@ impl Adapter for MemoryAdapter {
 
                 let doc_json = if opts.include_docs && !deleted {
                     let rev_str = winner.to_string();
-                    stored.rev_data.get(&rev_str).map(|data| {
-                        let mut obj = match data {
-                            serde_json::Value::Object(m) => m.clone(),
-                            _ => serde_json::Map::new(),
-                        };
-                        obj.insert("_id".into(), serde_json::Value::String(key.clone()));
-                        obj.insert("_rev".into(), serde_json::Value::String(rev_str));
+                    stored.json(key, &rev_str, false, blobs).map(|mut obj| {
                         // Include conflicts if requested
                         if opts.conflicts {
                             let conflicts = collect_conflicts(&stored.rev_tree);
@@ -572,6 +601,7 @@ impl Adapter for MemoryAdapter {
 
     async fn changes(&self, opts: ChangesOptions) -> Result<ChangesResponse> {
         let inner = self.inner.read().await;
+        let blobs = opts.attachments.then_some(&inner.attachments);
         if opts.limit == Some(0) {
             return Ok(empty_changes(&opts, inner.update_seq));
         }
@@ -615,20 +645,9 @@ impl Adapter for MemoryAdapter {
                 .unwrap_or_default();
 
             let doc = if opts.include_docs {
-                stored.and_then(|s| {
-                    s.rev_data.get(&rev_str).map(|data| {
-                        let mut obj = match data {
-                            serde_json::Value::Object(m) => m.clone(),
-                            _ => serde_json::Map::new(),
-                        };
-                        obj.insert("_id".into(), serde_json::Value::String(doc_id.clone()));
-                        obj.insert("_rev".into(), serde_json::Value::String(rev_str.clone()));
-                        if *deleted {
-                            obj.insert("_deleted".into(), serde_json::Value::Bool(true));
-                        }
-                        serde_json::Value::Object(obj)
-                    })
-                })
+                stored
+                    .and_then(|s| s.json(doc_id, &rev_str, *deleted, blobs))
+                    .map(serde_json::Value::Object)
             } else {
                 None
             };
@@ -730,18 +749,11 @@ impl Adapter for MemoryAdapter {
                         }
                     };
 
-                    if let Some(data) = stored.rev_data.get(&rev_str) {
-                        let deleted = stored.rev_deleted.get(&rev_str).copied().unwrap_or(false);
-                        let mut obj = match data {
-                            serde_json::Value::Object(m) => m.clone(),
-                            _ => serde_json::Map::new(),
-                        };
-                        obj.insert("_id".into(), serde_json::Value::String(item.id.clone()));
-                        obj.insert("_rev".into(), serde_json::Value::String(rev_str.clone()));
-                        if deleted {
-                            obj.insert("_deleted".into(), serde_json::Value::Bool(true));
-                        }
-
+                    let deleted = stored.rev_deleted.get(&rev_str).copied().unwrap_or(false);
+                    // With the attachments' data, so replication carries
+                    // their bytes end-to-end.
+                    let found = stored.json(&item.id, &rev_str, deleted, Some(&inner.attachments));
+                    if let Some(mut obj) = found {
                         // Include _revisions for replication
                         if let Ok((pos, ref hash)) = parse_rev(&rev_str)
                             && let Some(ancestry) = find_rev_ancestry(&stored.rev_tree, pos, hash)
@@ -753,21 +765,6 @@ impl Adapter for MemoryAdapter {
                                     "ids": ancestry
                                 }),
                             );
-                        }
-
-                        // Include inline attachments so replication carries
-                        // their bytes end-to-end.
-                        if let Some(atts) = stored.rev_attachments.get(&rev_str)
-                            && !atts.is_empty()
-                        {
-                            let att_map = atts
-                                .iter()
-                                .map(|(name, meta)| {
-                                    let bytes = inner.attachments.get(&meta.digest);
-                                    (name.clone(), meta.to_json(bytes.map(Vec::as_slice)))
-                                })
-                                .collect();
-                            obj.insert("_attachments".into(), serde_json::Value::Object(att_map));
                         }
 
                         bulk_docs.push(BulkGetDoc::ok(serde_json::Value::Object(obj)));

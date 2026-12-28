@@ -695,9 +695,9 @@ async fn run(cli: Cli) -> rouchdb::Result<()> {
             let mut docs = Vec::with_capacity(all.rows.len());
             let mut conflicted = Vec::new();
             for row in all.rows {
-                // all_docs bodies carry no attachments, so read each doc
-                // (with its conflicts, to warn about them) and inline the
-                // attachment data in the format `import` reads back.
+                // Read each doc with its conflicts, to warn about them, and
+                // inline the attachment data in the format `import` reads
+                // back.
                 let doc = db
                     .get_with_opts(
                         &row.key,

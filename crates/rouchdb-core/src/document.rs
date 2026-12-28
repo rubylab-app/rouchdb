@@ -760,6 +760,9 @@ pub struct AllDocsOptions {
     pub inclusive_end: bool,
     /// Include `_conflicts` for each document (requires `include_docs`).
     pub conflicts: bool,
+    /// Include the data of the attachments in each document (requires
+    /// `include_docs`), which otherwise lists them as stubs.
+    pub attachments: bool,
     /// Include `update_seq` in the response.
     pub update_seq: bool,
 }
@@ -777,6 +780,7 @@ impl AllDocsOptions {
             limit: None,
             inclusive_end: true,
             conflicts: false,
+            attachments: false,
             update_seq: false,
         }
     }
@@ -1019,6 +1023,9 @@ pub struct ChangesOptions {
     pub selector: Option<serde_json::Value>,
     /// Include conflicting revisions per change event.
     pub conflicts: bool,
+    /// Include the data of the attachments in each document (requires
+    /// `include_docs`), which otherwise lists them as stubs.
+    pub attachments: bool,
     /// Changes style: `MainOnly` (default) returns only winning rev,
     /// `AllDocs` returns all leaf revisions.
     pub style: ChangesStyle,

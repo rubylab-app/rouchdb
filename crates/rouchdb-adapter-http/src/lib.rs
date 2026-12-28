@@ -701,6 +701,9 @@ impl Adapter for HttpAdapter {
         let mut params = Vec::new();
         if opts.include_docs {
             params.push("include_docs=true".into());
+            if opts.attachments {
+                params.push("attachments=true".into());
+            }
         }
         if opts.descending {
             params.push("descending=true".into());
@@ -763,6 +766,9 @@ impl Adapter for HttpAdapter {
         // so fetch the docs for them and drop them afterwards if unwanted.
         if opts.include_docs || opts.conflicts {
             params.push("include_docs=true".into());
+        }
+        if opts.include_docs && opts.attachments {
+            params.push("attachments=true".into());
         }
         if opts.descending {
             params.push("descending=true".into());
@@ -2069,6 +2075,54 @@ mod tests {
         );
         assert_eq!(requests[2].line(), "POST /db/_all_docs");
         assert_eq!(requests[2].json(), serde_json::json!({"keys": ["a", "b"]}));
+    }
+
+    #[tokio::test]
+    async fn attachments_are_requested_only_with_the_docs() {
+        use rouchdb_core::document::{AllDocsOptions, ChangesOptions};
+        let rows = r#"{"total_rows":0,"offset":0,"rows":[]}"#;
+        let changes = r#"{"results":[],"last_seq":"0"}"#;
+        let (url, requests) = scripted_server(vec![
+            ("200 OK", rows.into()),
+            ("200 OK", rows.into()),
+            ("200 OK", changes.into()),
+            ("200 OK", changes.into()),
+        ])
+        .await;
+        let db = adapter_at(&url);
+
+        for include_docs in [true, false] {
+            db.all_docs(AllDocsOptions {
+                include_docs,
+                attachments: true,
+                ..AllDocsOptions::new()
+            })
+            .await
+            .unwrap();
+        }
+        for include_docs in [true, false] {
+            // `conflicts` makes the adapter fetch the docs for itself.
+            db.changes(ChangesOptions {
+                include_docs,
+                attachments: true,
+                conflicts: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        }
+
+        let requests = requests.lock().unwrap();
+        let docs = ("include_docs", "true");
+        let attachments = ("attachments", "true");
+        assert_eq!(requests[0].query, query(&[docs, attachments]));
+        assert_eq!(requests[1].query, query(&[]));
+        let (since, conflicts) = (("since", "0"), ("conflicts", "true"));
+        assert_eq!(
+            requests[2].query,
+            query(&[since, docs, attachments, conflicts])
+        );
+        assert_eq!(requests[3].query, query(&[since, docs, conflicts]));
     }
 
     #[tokio::test]

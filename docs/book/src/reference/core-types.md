@@ -354,6 +354,7 @@ pub struct AllDocsOptions {
     pub limit: Option<u64>,
     pub inclusive_end: bool,
     pub conflicts: bool,
+    pub attachments: bool,
     pub update_seq: bool,
 }
 ```
@@ -370,6 +371,7 @@ pub struct AllDocsOptions {
 | `limit` | `Option<u64>` | `None` | Maximum number of rows to return. |
 | `inclusive_end` | `bool` | `true` | Whether the `end_key` is included in the range. |
 | `conflicts` | `bool` | `false` | Include `_conflicts` for each document (requires `include_docs`). |
+| `attachments` | `bool` | `false` | Include the data of the attachments (requires `include_docs`), which are stubs otherwise. |
 | `update_seq` | `bool` | `false` | Include the current `update_seq` in the response. |
 
 `AllDocsOptions::default()` is the same as `AllDocsOptions::new()`: `inclusive_end: true`, like CouchDB. (Before 0.5, `Default` set `inclusive_end: false`.)
@@ -390,6 +392,7 @@ pub struct ChangesOptions {
     pub doc_ids: Option<Vec<String>>,
     pub selector: Option<serde_json::Value>,
     pub conflicts: bool,
+    pub attachments: bool,
     pub style: ChangesStyle,
 }
 ```
@@ -404,6 +407,7 @@ pub struct ChangesOptions {
 | `doc_ids` | `Option<Vec<String>>` | `None` | Filter changes to only these document IDs. |
 | `selector` | `Option<serde_json::Value>` | `None` | Mango selector to filter changes. Only changes matching the selector are returned. |
 | `conflicts` | `bool` | `false` | Include conflicting revisions per change event. |
+| `attachments` | `bool` | `false` | Include the data of the attachments (requires `include_docs`), which are stubs otherwise. |
 | `style` | `ChangesStyle` | `MainOnly` | `MainOnly` returns only the winning revision; `AllDocs` returns all leaf revisions. |
 
 ---

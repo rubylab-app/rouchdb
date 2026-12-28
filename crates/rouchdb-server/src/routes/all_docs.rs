@@ -26,6 +26,7 @@ pub struct AllDocsQuery {
     pub descending: Option<String>,
     pub inclusive_end: Option<String>,
     pub conflicts: Option<String>,
+    pub attachments: Option<String>,
     pub update_seq: Option<String>,
 }
 
@@ -111,6 +112,7 @@ impl AllDocsQuery {
         let include_docs = parse_bool(self.include_docs.as_deref(), false)?;
         let inclusive_end = parse_bool(self.inclusive_end.as_deref(), true)?;
         let conflicts = parse_bool(self.conflicts.as_deref(), false)?;
+        let attachments = parse_bool(self.attachments.as_deref(), false)?;
         let update_seq = parse_bool(self.update_seq.as_deref(), false)?;
         let limit = parse_count(self.limit.as_deref())?;
         let skip = parse_count(self.skip.as_deref())?.unwrap_or(0);
@@ -156,6 +158,7 @@ impl AllDocsQuery {
             descending,
             inclusive_end,
             conflicts,
+            attachments,
             update_seq,
         };
         Ok(match keys {

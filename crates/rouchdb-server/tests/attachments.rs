@@ -184,3 +184,57 @@ async fn attachment_names_may_contain_slashes() {
     assert_eq!(&get(&app, "/db/doc/dir/h.txt").await.body[..], b"nested");
     assert_eq!(&get(&app, "/db/doc/dir%2Fh.txt").await.body[..], b"nested");
 }
+
+/// #76: the documents in `_all_docs`, `_changes` and `_find` responses list
+/// their attachments, with their data under `attachments=true`.
+#[tokio::test]
+async fn embedded_docs_have_attachments() {
+    let (_dir, apps) = local_apps();
+    for (name, _db, app) in apps {
+        let resp = put(
+            &app,
+            "/db/a",
+            json!({"k": 1, "_attachments": {"h.txt": {"content_type": "text/plain", "data": "aGVsbG8="}}}),
+        )
+        .await;
+        rev_of(&resp);
+        let stubs = get(&app, "/db/a").await.json();
+        assert_eq!(stubs["_attachments"]["h.txt"]["stub"], true, "{name}");
+        let full = get(&app, "/db/a?attachments=true").await.json();
+        assert_eq!(full["_attachments"]["h.txt"]["data"], "aGVsbG8=", "{name}");
+
+        for (param, expected) in [
+            ("", &stubs),
+            ("&attachments=false", &stubs),
+            ("&attachments=true", &full),
+        ] {
+            let query = format!("include_docs=true{param}");
+            let all_docs = format!("/db/_all_docs?{query}");
+            let rows = get(&app, &all_docs).await.json();
+            assert_eq!(&rows["rows"][0]["doc"], expected, "{name} {all_docs}");
+            let rows = post(&app, &all_docs, json!({"keys": ["a"]})).await.json();
+            assert_eq!(&rows["rows"][0]["doc"], expected, "{name} POST {all_docs}");
+
+            let changes = format!("/db/_changes?{query}");
+            for uri in [changes.clone(), format!("{changes}&feed=longpoll")] {
+                let body = get(&app, &uri).await.json();
+                assert_eq!(&body["results"][0]["doc"], expected, "{name} {uri}");
+            }
+            let uri = format!("{changes}&feed=continuous&timeout=1");
+            let body = get(&app, &uri).await.body;
+            let line = body.split(|b| *b == b'\n').next().unwrap();
+            let change: serde_json::Value = serde_json::from_slice(line).unwrap();
+            assert_eq!(&change["doc"], expected, "{name} {uri}");
+        }
+
+        let body = json!({"include_docs": true, "attachments": true});
+        let changes = post(&app, "/db/_changes", body).await.json();
+        assert_eq!(changes["results"][0]["doc"], full, "{name}");
+
+        let found = post(&app, "/db/_find", json!({"selector": {"k": 1}})).await;
+        assert_eq!(found.json()["docs"], json!([stubs]), "{name}");
+
+        let resp = get(&app, "/db/_all_docs?attachments=x").await;
+        assert_eq!(resp.status, StatusCode::BAD_REQUEST, "{name}");
+    }
+}

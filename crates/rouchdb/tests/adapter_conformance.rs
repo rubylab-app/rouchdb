@@ -760,7 +760,148 @@ async fn replication_carries_attachments(fx: Fx) {
     }
 }
 
+/// #76: documents embedded in `all_docs`, `changes`, `find` and view rows
+/// list their attachments as stubs, or with their data when asked for.
+async fn embedded_docs_have_attachments(mut fx: Fx) {
+    let r1 = write(fx.db(), serde_json::json!({"_id": "d", "k": 1})).await;
+    fx.db()
+        .put_attachment("d", "a.txt", &r1, b"hello".to_vec(), "text/plain")
+        .await
+        .unwrap();
+    write(fx.db(), serde_json::json!({"_id": "plain", "k": 2})).await;
+    let gone = write(
+        fx.db(),
+        serde_json::json!({
+            "_id": "gone",
+            "_attachments": {"b.txt": {"content_type": "text/plain", "data": "aGkh"}}
+        }),
+    )
+    .await;
+    fx.db().remove("gone", &gone).await.unwrap();
+    fx.reopen();
+    let db = fx.db();
+
+    let stubs = db.get("d").await.unwrap().to_json();
+    assert_eq!(
+        stubs["_attachments"],
+        serde_json::json!({"a.txt": {
+            "content_type": "text/plain",
+            "revpos": 2,
+            "digest": attachment_digest(b"hello"),
+            "length": 5,
+            "stub": true,
+        }})
+    );
+    let opts = GetOptions {
+        attachments: true,
+        ..Default::default()
+    };
+    let full = db.get_with_opts("d", opts).await.unwrap().to_json();
+    assert_eq!(full["_attachments"]["a.txt"]["data"], "aGVsbG8=");
+    let plain = db.get("plain").await.unwrap().to_json();
+    assert!(plain.get("_attachments").is_none());
+
+    for (attachments, expected) in [(false, &stubs), (true, &full)] {
+        let range = AllDocsOptions {
+            include_docs: true,
+            attachments,
+            ..AllDocsOptions::new()
+        };
+        let keys = AllDocsOptions {
+            keys: Some(vec!["d".into(), "plain".into()]),
+            ..range.clone()
+        };
+        for opts in [range, keys] {
+            let rows = db.all_docs(opts).await.unwrap().rows;
+            let docs: Vec<_> = rows.iter().map(|row| row.doc.as_ref().unwrap()).collect();
+            assert_eq!(docs, [expected, &plain]);
+        }
+
+        let opts = ChangesOptions {
+            include_docs: true,
+            attachments,
+            ..Default::default()
+        };
+        let changes = db.changes(opts).await.unwrap().results;
+        let of = |id: &str| changes.iter().find(|c| c.id == id).unwrap().doc.clone();
+        assert_eq!(of("d").as_ref(), Some(expected));
+        assert_eq!(of("plain").as_ref(), Some(&plain));
+        let tombstone = of("gone").unwrap();
+        assert_eq!(tombstone["_deleted"], true);
+        assert!(tombstone.get("_attachments").is_none(), "{tombstone}");
+    }
+
+    // Without `include_docs`, `attachments` adds nothing.
+    let opts = AllDocsOptions {
+        attachments: true,
+        ..AllDocsOptions::new()
+    };
+    let rows = db.all_docs(opts).await.unwrap().rows;
+    assert!(rows.iter().all(|row| row.doc.is_none()));
+    let opts = ChangesOptions {
+        attachments: true,
+        ..Default::default()
+    };
+    let changes = db.changes(opts).await.unwrap().results;
+    assert!(changes.iter().all(|change| change.doc.is_none()));
+
+    // Without an index, then with one.
+    let query = FindOptions {
+        selector: serde_json::json!({"k": 1}),
+        ..Default::default()
+    };
+    assert_eq!(
+        db.find(query.clone()).await.unwrap().docs,
+        std::slice::from_ref(&stubs)
+    );
+    db.create_index(IndexDefinition {
+        name: String::new(),
+        fields: vec![SortField::Simple("k".into())],
+        ddoc: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        db.find(query).await.unwrap().docs,
+        std::slice::from_ref(&stubs)
+    );
+
+    let by_k = |doc: &serde_json::Value| vec![(doc["k"].clone(), serde_json::Value::Null)];
+    let opts = ViewQueryOptions {
+        include_docs: true,
+        reduce: false,
+        key: Some(1.into()),
+        ..ViewQueryOptions::new()
+    };
+    let rows = query_view(db.adapter(), &by_k, None, opts)
+        .await
+        .unwrap()
+        .rows;
+    assert_eq!(rows[0].doc.as_ref(), Some(&stubs));
+}
+
+/// #76: a document read from `all_docs` can be written back as it is,
+/// keeping its attachments.
+async fn embedded_doc_round_trips(fx: Fx) {
+    let db = fx.db();
+    let r1 = write(db, serde_json::json!({"_id": "d"})).await;
+    db.put_attachment("d", "a.txt", &r1, b"hello".to_vec(), "text/plain")
+        .await
+        .unwrap();
+    let opts = AllDocsOptions {
+        include_docs: true,
+        ..AllDocsOptions::new()
+    };
+    let mut json = db.all_docs(opts).await.unwrap().rows.remove(0).doc.unwrap();
+    json["edited"] = true.into();
+    write(db, json).await;
+    assert_eq!(db.get("d").await.unwrap().data["edited"], true);
+    assert_eq!(db.get_attachment("d", "a.txt").await.unwrap(), b"hello");
+}
+
 conformance!(attachments:
+    embedded_docs_have_attachments,
+    embedded_doc_round_trips,
     update_keeps_attachments,
     inline_attachment_through_bulk_docs,
     attachment_bytes_per_revision,
