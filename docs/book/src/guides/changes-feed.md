@@ -47,6 +47,7 @@ let opts = ChangesOptions {
     live: false,                                  // one-shot mode
     doc_ids: Some(vec!["user:alice".into()]),     // only these document IDs
     selector: None,                               // Mango selector filter
+    ..Default::default()
 };
 ```
 
@@ -56,6 +57,7 @@ let opts = ChangesOptions {
 | `limit` | `Option<u64>` | Maximum number of change events to return. |
 | `descending` | `bool` | Reverse the order (newest first). |
 | `include_docs` | `bool` | Include the full document body in each event. |
+| `attachments` | `bool` | With `include_docs`, include the data of the attachments, which are stubs otherwise. |
 | `live` | `bool` | Used internally by the adapter; for live streaming, use `LiveChangesStream`. |
 | `doc_ids` | `Option<Vec<String>>` | Filter changes to only these document IDs. |
 | `selector` | `Option<serde_json::Value>` | Mango selector — only changes matching this selector are returned. |

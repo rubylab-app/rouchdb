@@ -173,7 +173,7 @@ This distinction is critical for correct replication behavior. When documents ar
 
 - Returns documents sorted by `_id` in CouchDB collation order.
 - Supports key range filtering via `start_key`, `end_key`, `key`, and `keys`.
-- When `include_docs` is true, the full document body is included in each row.
+- When `include_docs` is true, the full document body is included in each row, with its attachments as stubs, or with their data when `attachments` is also true.
 - Deleted documents are excluded from results unless requested with `keys`.
 - With `keys`, one row per requested key in request order (reversed for `descending`, duplicates kept): a deleted document is a row with `value.deleted == Some(true)` and no `doc`, an unknown ID is `AllDocsRow::not_found(key)`.
 - Supports `descending` order, `skip`, and `limit` for pagination (with `keys`, they count every row, error rows included).
@@ -182,7 +182,7 @@ This distinction is critical for correct replication behavior. When documents ar
 
 - Returns change events in sequence order, starting after `opts.since`.
 - Each `ChangeEvent` contains the document `_id`, the sequence number, and the list of changed revisions.
-- When `include_docs` is true, the full document body is included.
+- When `include_docs` is true, the full document body is included, with its attachments as in `all_docs`.
 - Supports `limit` to cap the number of results, `descending` for reverse order, and `doc_ids` to filter by specific document IDs.
 - The `last_seq` in the response can be passed as `since` in the next call for incremental polling.
 

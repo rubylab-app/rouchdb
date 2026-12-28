@@ -36,6 +36,8 @@ pub struct ChangesQuery {
     pub style: Option<String>,
     #[serde(default)]
     pub conflicts: Option<bool>,
+    #[serde(default)]
+    pub attachments: Option<bool>,
     pub doc_ids: Option<String>,
     pub filter: Option<String>,
     pub feed: Option<String>,
@@ -224,6 +226,10 @@ async fn parse_request(
         conflicts: query
             .conflicts
             .or_else(|| from_body("conflicts").and_then(|v| v.as_bool()))
+            .unwrap_or(false),
+        attachments: query
+            .attachments
+            .or_else(|| from_body("attachments").and_then(|v| v.as_bool()))
             .unwrap_or(false),
         style,
     };

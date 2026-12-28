@@ -62,13 +62,16 @@ async fn database_destroy_http() {
 
     db.destroy().await.unwrap();
 
-    // The database is gone from the server...
-    let status = reqwest::Client::new()
-        .get(url.url())
-        .send()
-        .await
-        .unwrap()
-        .status();
+    // The database is gone from the server, which can answer 500 for a
+    // moment until its shard map cache notices the deletion...
+    let mut status = reqwest::StatusCode::INTERNAL_SERVER_ERROR;
+    for _ in 0..50 {
+        status = reqwest::get(url.url()).await.unwrap().status();
+        if status != reqwest::StatusCode::INTERNAL_SERVER_ERROR {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
     assert_eq!(status, 404);
     // ...and, like the local adapters, the handle then behaves as a new,
     // empty database: it is re-created on its next use.

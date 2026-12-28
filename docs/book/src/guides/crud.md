@@ -176,6 +176,7 @@ for row in &response.rows {
 - `key` -- fetch a single key.
 - `keys` -- fetch a specific set of keys.
 - `include_docs` -- embed full document bodies in results.
+- `attachments` -- with `include_docs`, include the data of the attachments, which are stubs otherwise.
 - `conflicts` -- include conflict information for each document.
 - `update_seq` -- include the database update sequence in the response.
 - `descending` -- reverse the sort order.

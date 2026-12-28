@@ -218,6 +218,19 @@ scenario('attachments: put, get and remove', async (t) => {
     t: { ...inline, digest: md5(text), revpos: 3 },
   });
 
+  // Also in the documents of allDocs and changes.
+  const stubs = (await db.get('x/y'))._attachments;
+  const embedded = async (attachments) => {
+    const opts = { include_docs: true, attachments };
+    const { rows } = await db.allDocs(opts);
+    const { results } = await db.changes(opts);
+    return [rows[0].doc._attachments, results[0].doc._attachments];
+  };
+  assert.deepEqual(await embedded(false), [stubs, stubs]);
+  for (const atts of await embedded(true)) {
+    assert.deepEqual([atts[name].data, atts.t.data], [bytes.toString('base64'), inline.data]);
+  }
+
   const removed = await db.removeAttachment('x/y', name, both.rev);
   assert.equal(generation(removed.rev), 4);
   // PouchDB rejects with the response itself.

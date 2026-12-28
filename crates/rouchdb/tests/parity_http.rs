@@ -397,3 +397,66 @@ async fn mango_find_with_index_http() {
 
     assert_eq!(result.docs.len(), 2);
 }
+
+/// #76: the local adapters embed documents with the same attachments as
+/// CouchDB, as stubs and with their data.
+#[tokio::test]
+#[ignore = "requires CouchDB"]
+async fn embedded_docs_have_attachments_like_couchdb() {
+    let url = fresh_remote_db("embedded_atts").await;
+    let doc = serde_json::json!({
+        "k": 1,
+        "_attachments": {"a.txt": {"content_type": "text/plain", "data": "aGVsbG8="}}
+    });
+    let mut seen = Vec::new();
+    for db in [Database::http(&url), Database::memory("local")] {
+        db.put("d", doc.clone()).await.unwrap();
+        let mut docs = Vec::new();
+        for attachments in [false, true] {
+            let opts = AllDocsOptions {
+                include_docs: true,
+                attachments,
+                ..AllDocsOptions::new()
+            };
+            docs.push(db.all_docs(opts).await.unwrap().rows.remove(0).doc.unwrap());
+            let opts = ChangesOptions {
+                include_docs: true,
+                attachments,
+                ..Default::default()
+            };
+            docs.push(
+                db.changes(opts)
+                    .await
+                    .unwrap()
+                    .results
+                    .remove(0)
+                    .doc
+                    .unwrap(),
+            );
+        }
+        let opts = FindOptions {
+            selector: serde_json::json!({"k": 1}),
+            ..Default::default()
+        };
+        docs.push(db.find(opts).await.unwrap().docs.remove(0));
+
+        // The digest depends on whether CouchDB compresses the data, and
+        // only local adapters send `length` and `stub` with it (#78).
+        let atts: Vec<_> = docs
+            .into_iter()
+            .map(|mut doc| {
+                let att = doc["_attachments"]["a.txt"].as_object_mut().unwrap();
+                att.remove("digest").unwrap();
+                if att.contains_key("data") {
+                    att.remove("length");
+                    att.remove("stub");
+                }
+                serde_json::Value::Object(att.clone())
+            })
+            .collect();
+        assert_eq!(atts[0]["stub"], true);
+        assert_eq!(atts[2]["data"], "aGVsbG8=");
+        seen.push(atts);
+    }
+    assert_eq!(seen[0], seen[1]);
+}
