@@ -1594,16 +1594,16 @@ dependencies = [
 
 [[package]]
 name = "rouchdb"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "base64",
  "reqwest",
  "rouchdb-adapter-http",
  "rouchdb-adapter-memory",
- "rouchdb-adapter-redb 0.5.1",
+ "rouchdb-adapter-redb 0.6.0",
  "rouchdb-changes",
- "rouchdb-core 0.5.1",
+ "rouchdb-core 0.6.0",
  "rouchdb-query",
  "rouchdb-replication",
  "rouchdb-views",
@@ -1615,12 +1615,12 @@ dependencies = [
 
 [[package]]
 name = "rouchdb-adapter-http"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "percent-encoding",
  "reqwest",
- "rouchdb-core 0.5.1",
+ "rouchdb-core 0.6.0",
  "serde",
  "serde_json",
  "tokio",
@@ -1628,11 +1628,11 @@ dependencies = [
 
 [[package]]
 name = "rouchdb-adapter-memory"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "base64",
- "rouchdb-core 0.5.1",
+ "rouchdb-core 0.6.0",
  "serde_json",
  "tokio",
  "uuid",
@@ -1658,23 +1658,6 @@ dependencies = [
 [[package]]
 name = "rouchdb-adapter-redb"
 version = "0.5.1"
-dependencies = [
- "async-trait",
- "base64",
- "md-5",
- "redb 2.6.3",
- "redb 4.6.0",
- "rouchdb-core 0.5.1",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "uuid",
-]
-
-[[package]]
-name = "rouchdb-adapter-redb"
-version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "13f7bd3efa81606f6b571c5595877ca98a86467eb2d7e9999e1db92802ff9176"
 dependencies = [
@@ -1682,7 +1665,7 @@ dependencies = [
  "base64",
  "md-5",
  "redb 2.6.3",
- "rouchdb-core 0.5.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "rouchdb-core 0.5.1",
  "serde",
  "serde_json",
  "tokio",
@@ -1690,12 +1673,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "rouchdb-adapter-redb"
+version = "0.6.0"
+dependencies = [
+ "async-trait",
+ "base64",
+ "md-5",
+ "redb 2.6.3",
+ "redb 4.6.0",
+ "rouchdb-core 0.6.0",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "rouchdb-bench"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "criterion",
  "rouchdb",
- "rouchdb-core 0.5.1",
+ "rouchdb-core 0.6.0",
  "serde_json",
  "tempfile",
  "tokio",
@@ -1703,11 +1703,11 @@ dependencies = [
 
 [[package]]
 name = "rouchdb-changes"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "rouchdb-adapter-memory",
- "rouchdb-core 0.5.1",
+ "rouchdb-core 0.6.0",
  "rouchdb-query",
  "serde_json",
  "tokio",
@@ -1716,7 +1716,7 @@ dependencies = [
 
 [[package]]
 name = "rouchdb-cli"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "assert_cmd",
  "base64",
@@ -1725,7 +1725,7 @@ dependencies = [
  "redb 2.6.3",
  "reqwest",
  "rouchdb",
- "rouchdb-core 0.5.1",
+ "rouchdb-core 0.6.0",
  "serde_json",
  "tempfile",
  "tokio",
@@ -1734,15 +1734,15 @@ dependencies = [
 
 [[package]]
 name = "rouchdb-compat-tests"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "redb 2.6.3",
  "rouchdb-adapter-redb 0.4.0",
  "rouchdb-adapter-redb 0.5.1",
- "rouchdb-adapter-redb 0.5.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "rouchdb-adapter-redb 0.6.0",
  "rouchdb-core 0.4.0",
  "rouchdb-core 0.5.1",
- "rouchdb-core 0.5.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "rouchdb-core 0.6.0",
  "serde_json",
  "tempfile",
  "tokio",
@@ -1764,20 +1764,6 @@ dependencies = [
 [[package]]
 name = "rouchdb-core"
 version = "0.5.1"
-dependencies = [
- "async-trait",
- "base64",
- "md-5",
- "proptest",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "rouchdb-core"
-version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "eaa31dd9286ddcb8de093ce764956c1e30a4366fa809e9cb9b9691c9a7a86577"
 dependencies = [
@@ -1791,12 +1777,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "rouchdb-core"
+version = "0.6.0"
+dependencies = [
+ "async-trait",
+ "base64",
+ "md-5",
+ "proptest",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "rouchdb-query"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "fancy-regex",
  "rouchdb-adapter-memory",
- "rouchdb-core 0.5.1",
+ "rouchdb-core 0.6.0",
  "serde",
  "serde_json",
  "tokio",
@@ -1804,12 +1804,12 @@ dependencies = [
 
 [[package]]
 name = "rouchdb-replication"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "md-5",
  "rouchdb-adapter-memory",
- "rouchdb-core 0.5.1",
+ "rouchdb-core 0.6.0",
  "rouchdb-query",
  "serde",
  "serde_json",
@@ -1820,7 +1820,7 @@ dependencies = [
 
 [[package]]
 name = "rouchdb-server"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -1832,7 +1832,7 @@ dependencies = [
  "mime_guess",
  "reqwest",
  "rouchdb",
- "rouchdb-core 0.5.1",
+ "rouchdb-core 0.6.0",
  "rouchdb-replication",
  "rust-embed",
  "serde",
@@ -1847,10 +1847,10 @@ dependencies = [
 
 [[package]]
 name = "rouchdb-views"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "rouchdb-adapter-memory",
- "rouchdb-core 0.5.1",
+ "rouchdb-core 0.6.0",
  "rouchdb-query",
  "serde",
  "serde_json",

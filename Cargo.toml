@@ -17,7 +17,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.5.1"
+version = "0.6.0"
 edition = "2024"
 # Minimum supported Rust version, checked in CI (`msrv` job). redb 4 needs
 # 1.90.
