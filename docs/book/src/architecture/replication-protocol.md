@@ -380,7 +380,9 @@ Key implementation details:
   change made during a pass triggers another pass. For a source that cannot
   announce changes, the loop calls `Adapter::wait_for_changes`: the HTTP
   adapter sends `_changes?feed=longpoll&limit=1` with a `timeout` of 25
-  seconds (less with a short read timeout) and the `doc_ids` filter, if any.
+  seconds (less with a short read timeout) and the `doc_ids` filter, if any,
+  and reads the feed once a second later, for a write that CouchDB missed
+  while the request was starting.
   The answer only starts the next pass, which reads the feed as always. A
   source that cannot wait either, or whose waits fail, is polled: the loop
   sleeps for `poll_interval`.
