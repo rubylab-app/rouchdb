@@ -346,7 +346,7 @@ handle.cancel();
 
 ### Waiting for Changes
 
-While there is nothing to copy from a remote CouchDB, the replication keeps one request open (`_changes?feed=longpoll`), which CouchDB answers as soon as there is a change. It is sent again every 25 seconds, or half of `HttpAdapterOptions::read_timeout` if that is less, so an idle replication sends a few requests per minute whatever its `poll_interval`.
+While there is nothing to copy from a remote CouchDB, the replication keeps one request open (`_changes?feed=longpoll`), which CouchDB answers as soon as there is a change. It is sent again every 25 seconds, or half of `HttpAdapterOptions::read_timeout` if that is less, so an idle replication sends a few requests per minute whatever its `poll_interval`. One second into each of them the changes are also read once: CouchDB can miss a write made at the moment a request starts, and would only report it with the next write or after the 25 seconds.
 
 If those requests fail, for example because a proxy does not allow them, the replication reads the changes every `poll_interval` instead and tries again after some minutes. To always do that, turn them off:
 
