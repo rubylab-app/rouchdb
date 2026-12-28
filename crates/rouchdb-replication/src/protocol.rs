@@ -1,11 +1,12 @@
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use rouchdb_core::adapter::{Adapter, ChangeNotice};
 use rouchdb_core::document::*;
 use rouchdb_core::error::Result;
 use tokio::sync::{broadcast, mpsc};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use rouchdb_query::CompiledSelector;
@@ -62,7 +63,8 @@ impl Clone for ReplicationFilter {
 /// # let _ = opts;
 /// ```
 pub struct ReplicationOptions {
-    /// Number of documents to process per batch.
+    /// Number of documents to process per batch (default: 100, which `0`
+    /// also means).
     pub batch_size: u64,
     /// Maximum number of batches to buffer (PouchDB option). Currently has
     /// no effect: batches are fetched and written one at a time.
@@ -76,7 +78,8 @@ pub struct ReplicationOptions {
     pub retry: bool,
     /// Polling interval for live replication (default: 500ms), used when
     /// the source cannot announce its changes ([`Adapter::subscribe`]
-    /// returns `None`, as for a remote CouchDB).
+    /// returns `None`, as for a remote CouchDB). [`Duration::ZERO`] means the
+    /// default, and [`Duration::MAX`] in practice never polls.
     pub poll_interval: Duration,
     /// Backoff function for retry: takes attempt number, returns delay.
     pub back_off_function: Option<Box<dyn Fn(u32) -> Duration + Send + Sync>>,
@@ -103,6 +106,29 @@ impl Default for ReplicationOptions {
             checkpoint: true,
         }
     }
+}
+
+impl ReplicationOptions {
+    /// Replace the values that cannot make progress with the defaults: an
+    /// empty batch would read as the end of the changes feed, and polling
+    /// without a pause would never go idle.
+    fn normalized(mut self) -> Self {
+        let defaults = Self::default();
+        if self.batch_size == 0 {
+            self.batch_size = defaults.batch_size;
+        }
+        if self.poll_interval.is_zero() {
+            self.poll_interval = defaults.poll_interval;
+        }
+        self
+    }
+}
+
+/// The time `interval` from now, or the far future when it is too long to
+/// represent (`Duration::MAX`).
+fn deadline_after(interval: Duration) -> Instant {
+    const FAR_FUTURE: Duration = Duration::from_secs(30 * 365 * 24 * 60 * 60);
+    Instant::now() + interval.min(FAR_FUTURE)
 }
 
 /// Result of a completed replication.
@@ -247,6 +273,7 @@ pub async fn replicate(
     target: &dyn Adapter,
     opts: ReplicationOptions,
 ) -> Result<ReplicationResult> {
+    let opts = opts.normalized();
     let selector = compile_filter(&opts.filter)?;
     let session = new_session(source, target, &opts.filter).await?;
     let since = opts.since.clone();
@@ -257,7 +284,7 @@ pub async fn replicate(
         selector.as_ref(),
         &session,
         since,
-        None,
+        Observer::default(),
     )
     .await?;
     Ok(outcome.result)
@@ -275,6 +302,7 @@ pub async fn replicate_with_events(
     opts: ReplicationOptions,
     events_tx: mpsc::Sender<ReplicationEvent>,
 ) -> Result<ReplicationResult> {
+    let opts = opts.normalized();
     let selector = compile_filter(&opts.filter)?;
     let session = new_session(source, target, &opts.filter).await?;
     for warning in &session.warnings {
@@ -290,7 +318,10 @@ pub async fn replicate_with_events(
         selector.as_ref(),
         &session,
         since,
-        Some(&events_tx),
+        Observer {
+            events: Some(&events_tx),
+            progress: None,
+        },
     )
     .await?;
     let _ = events_tx
@@ -312,10 +343,99 @@ fn is_denied(error: &str) -> bool {
     error.eq_ignore_ascii_case("forbidden") || error.eq_ignore_ascii_case("unauthorized")
 }
 
-/// Send an event if there is a listener.
-async fn emit(events: Option<&mpsc::Sender<ReplicationEvent>>, event: ReplicationEvent) {
-    if let Some(tx) = events {
-        let _ = tx.send(event).await;
+/// Who follows a replication pass while it runs.
+#[derive(Clone, Copy, Default)]
+struct Observer<'a> {
+    events: Option<&'a mpsc::Sender<ReplicationEvent>>,
+    progress: Option<&'a Progress>,
+}
+
+impl Observer<'_> {
+    /// Send an event if there is a listener.
+    async fn emit(&self, event: ReplicationEvent) {
+        if let Some(tx) = self.events {
+            let _ = tx.send(event).await;
+        }
+    }
+}
+
+/// How far a live replication got. It outlives the replication's future,
+/// which a cancel drops at any point.
+#[derive(Default)]
+struct Progress(Mutex<ProgressState>);
+
+#[derive(Default)]
+struct ProgressState {
+    /// The result of the last pass that ended.
+    last_pass: Option<ReplicationResult>,
+    /// The batches finished by the pass in progress, once there are any.
+    current_pass: Option<ReplicationResult>,
+    /// The error that ended the last pass, if nothing finished since.
+    error: Option<String>,
+    /// Where the pass in progress started.
+    start: Seq,
+    /// The warnings of the session.
+    warnings: Vec<String>,
+}
+
+impl Progress {
+    fn lock(&self) -> MutexGuard<'_, ProgressState> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn pass_started(&self, start: Seq, warnings: &[String]) {
+        let mut state = self.lock();
+        state.start = start;
+        state.warnings = warnings.to_vec();
+    }
+
+    fn batch_finished(&self, result: ReplicationResult) {
+        let mut state = self.lock();
+        state.current_pass = Some(result);
+        state.error = None;
+    }
+
+    fn pass_ended(&self, result: ReplicationResult) {
+        let mut state = self.lock();
+        state.last_pass = Some(result);
+        state.current_pass = None;
+        state.error = None;
+    }
+
+    fn pass_failed(&self, error: String) {
+        self.lock().error = Some(error);
+    }
+
+    /// The result of a replication that ended by itself: its last pass's, if
+    /// one ended.
+    fn into_last_pass(self) -> Option<ReplicationResult> {
+        self.0
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_pass
+    }
+
+    /// The result of a cancelled replication: the finished batches of the
+    /// interrupted pass, or the last pass that ended, or nothing copied.
+    fn into_cancelled(self) -> ReplicationResult {
+        let state = self.0.into_inner().unwrap_or_else(|e| e.into_inner());
+        let mut result =
+            state
+                .current_pass
+                .or(state.last_pass)
+                .unwrap_or_else(|| ReplicationResult {
+                    ok: true,
+                    docs_read: 0,
+                    docs_written: 0,
+                    errors: Vec::new(),
+                    last_seq: state.start,
+                    warnings: state.warnings,
+                });
+        if let Some(error) = state.error {
+            result.ok = false;
+            result.errors.push(error);
+        }
+        result
     }
 }
 
@@ -391,7 +511,7 @@ async fn run_replication(
     selector: Option<&CompiledSelector>,
     session: &Session,
     since: Option<Seq>,
-    events: Option<&mpsc::Sender<ReplicationEvent>>,
+    observer: Observer<'_>,
 ) -> Result<RunOutcome> {
     // Checkpoints are used when enabled, meaningful for the filter, and
     // distinct for this pair of peers.
@@ -421,7 +541,25 @@ async fn run_replication(
     let mut failed = false;
     let mut checkpoint_failed = false;
 
-    emit(events, ReplicationEvent::Active).await;
+    // The result as of the last finished batch.
+    let result = |docs_read, docs_written, errors: &[String], last_seq: &Seq| ReplicationResult {
+        ok: errors.is_empty(),
+        docs_read,
+        docs_written,
+        errors: errors.to_vec(),
+        last_seq: last_seq.clone(),
+        warnings: session.warnings.clone(),
+    };
+    let batch_finished = |docs_read, docs_written, errors: &[String], last_seq: &Seq| {
+        if let Some(progress) = observer.progress {
+            progress.batch_finished(result(docs_read, docs_written, errors, last_seq));
+        }
+    };
+    if let Some(progress) = observer.progress {
+        progress.pass_started(current_seq.clone(), &session.warnings);
+    }
+
+    observer.emit(ReplicationEvent::Active).await;
 
     loop {
         // Step 2: Fetch changes from source. `all_docs` style lists every
@@ -460,6 +598,7 @@ async fn run_replication(
 
         if filtered_changes.is_empty() {
             current_seq = batch_last_seq;
+            batch_finished(total_docs_read, total_docs_written, &errors, &current_seq);
             if (changes.results.len() as u64) < opts.batch_size {
                 break;
             }
@@ -478,6 +617,7 @@ async fn run_replication(
         if diff.results.is_empty() {
             // Target already has everything in this batch
             current_seq = batch_last_seq;
+            batch_finished(total_docs_read, total_docs_written, &errors, &current_seq);
             if (changes.results.len() as u64) < opts.batch_size {
                 break;
             }
@@ -547,7 +687,9 @@ async fn run_replication(
                     // Rejected for good (validation or permissions). Like
                     // PouchDB's `denied`, report it and move on so a single
                     // doc cannot stall the replication forever.
-                    emit(events, ReplicationEvent::Error(message.clone())).await;
+                    observer
+                        .emit(ReplicationEvent::Error(message.clone()))
+                        .await;
                 } else {
                     batch_failed = true;
                 }
@@ -561,13 +703,11 @@ async fn run_replication(
             total_docs_written += attempted - failed;
         }
 
-        emit(
-            events,
-            ReplicationEvent::Change {
+        observer
+            .emit(ReplicationEvent::Change {
                 docs_read: total_docs_read,
-            },
-        )
-        .await;
+            })
+            .await;
 
         // Do not advance the checkpoint past a batch that had any fetch,
         // parse or (non-denied) write failure; stop so the next run retries
@@ -591,6 +731,7 @@ async fn run_replication(
             }
             checkpointed_seq = current_seq.clone();
         }
+        batch_finished(total_docs_read, total_docs_written, &errors, &current_seq);
 
         // Check if we got fewer results than batch_size (last batch)
         if (changes.results.len() as u64) < opts.batch_size {
@@ -615,14 +756,7 @@ async fn run_replication(
 
     let failure = failed.then(|| errors.join("; "));
     Ok(RunOutcome {
-        result: ReplicationResult {
-            ok: errors.is_empty(),
-            docs_read: total_docs_read,
-            docs_written: total_docs_written,
-            errors,
-            last_seq: current_seq,
-            warnings: session.warnings.clone(),
-        },
+        result: result(total_docs_read, total_docs_written, &errors, &current_seq),
         failure,
     })
 }
@@ -634,7 +768,18 @@ async fn run_replication(
 /// source that cannot, every `poll_interval`. Runs until the returned
 /// `ReplicationHandle` is cancelled/dropped.
 ///
-/// Events are emitted through the returned channel receiver.
+/// Events are emitted through the returned channel receiver. Drain it, or
+/// drop it if you do not need the events: the replication pauses while the
+/// channel is full, and ignores a closed one.
+///
+/// Cancelling stops the replication at once, wherever it is: a request in
+/// flight is dropped, not awaited, and the last event is one
+/// [`ReplicationEvent::Complete`], for which the channel always has room. It
+/// counts the batches that finished; the target may also have stored
+/// documents of the interrupted batch, which the next replication does not
+/// copy again. A local write that already started (redb runs it on another
+/// thread) still ends, maybe after `Complete`, and keeps the database open
+/// until then.
 ///
 /// Each pass checks the identity ([`Adapter::id`]) of both databases. When
 /// one changed (a memory or redb database that was destroyed, and maybe
@@ -661,16 +806,30 @@ pub fn replicate_live(
     target: Arc<dyn Adapter>,
     opts: ReplicationOptions,
 ) -> (mpsc::Receiver<ReplicationEvent>, ReplicationHandle) {
-    let (tx, rx) = mpsc::channel(64);
-    let mut opts = opts;
+    // 64 events of progress, and a slot reserved for the final Complete, so
+    // that sending it never waits for the receiver.
+    let (tx, rx) = mpsc::channel(65);
+    let complete = tx
+        .clone()
+        .try_reserve_owned()
+        .expect("a new channel has room");
+    let mut opts = opts.normalized();
     let poll_interval = opts.poll_interval;
     let retry = opts.retry;
     let back_off = opts.back_off_function.take();
 
     let cancel = CancellationToken::new();
-    let cancel_clone = cancel.clone();
+    let cancelled = cancel.clone();
+    let progress = Arc::new(Progress::default());
+    progress.lock().start = opts.since.clone().unwrap_or_default();
+    let run_progress = progress.clone();
 
-    tokio::spawn(async move {
+    // Owns the adapters and the sender: dropping it stops the replication
+    // wherever it is and releases them. The checkpoint is written after the
+    // documents, and replicated writes are idempotent, so this leaves the
+    // same state as a lost connection.
+    let run = async move {
+        let progress = run_progress;
         // An invalid selector can never succeed: report it and stop, even
         // with `retry`, before anything is read or written.
         let selector = match compile_filter(&opts.filter) {
@@ -688,9 +847,6 @@ pub fn replicate_live(
         let mut notices = source.subscribe();
         let mut target_notices = target.subscribe();
         let mut attempt: u32 = 0;
-        // Track the last successful result so a single terminal Complete can
-        // be emitted when the live loop finally exits.
-        let mut last_result: Option<ReplicationResult> = None;
         // Starts at the caller's `since` (or the checkpoint when unset), then
         // follows each pass's last_seq so polls never rescan the feed. One
         // session (one checkpointer) spans the live replication until a pass
@@ -732,7 +888,10 @@ pub fn replicate_live(
                     selector.as_ref(),
                     session,
                     since.clone(),
-                    Some(&tx),
+                    Observer {
+                        events: Some(&tx),
+                        progress: Some(&progress),
+                    },
                 )
                 .await
             }
@@ -754,7 +913,7 @@ pub fn replicate_live(
                             caught_up = true;
                         }
                     }
-                    last_result = Some(outcome.result);
+                    progress.pass_ended(outcome.result);
                     outcome.failure
                 }
                 Err(e) => {
@@ -762,6 +921,7 @@ pub fn replicate_live(
                     // derived (an HTTP adapter then falls back to its URL):
                     // derive it again on the next attempt.
                     session = None;
+                    progress.pass_failed(e.to_string());
                     Some(e.to_string())
                 }
             };
@@ -777,10 +937,8 @@ pub fn replicate_live(
                         let secs = (1u64 << attempt.min(6)).min(60);
                         Duration::from_secs(secs)
                     };
-                    tokio::select! {
-                        _ = tokio::time::sleep(delay) => continue 'live,
-                        _ = cancel_clone.cancelled() => break 'live,
-                    }
+                    tokio::time::sleep(delay).await;
+                    continue 'live;
                 } else {
                     break 'live;
                 }
@@ -816,13 +974,13 @@ pub fn replicate_live(
             }
 
             // Wait for a change on the source (its notifications, or
-            // poll_interval without them), a reset of the target (its
+            // poll_interval without them) or a reset of the target (its
             // notifications, or its id checked every poll_interval without
-            // them) or cancellation.
+            // them).
             if caught_up && notices.is_some() {
                 let _ = tx.send(ReplicationEvent::Paused).await;
             }
-            let mut deadline = tokio::time::Instant::now() + poll_interval;
+            let mut deadline = deadline_after(poll_interval);
             loop {
                 tokio::select! {
                     notice = next_notice(&mut notices), if notices.is_some() => {
@@ -848,7 +1006,7 @@ pub fn replicate_live(
                             Ok(_) => {}
                             Err(broadcast::error::RecvError::Closed) => {
                                 target_notices = None; // check its id from now on
-                                deadline = tokio::time::Instant::now() + poll_interval;
+                                deadline = deadline_after(poll_interval);
                             }
                             Err(broadcast::error::RecvError::Lagged(_)) => {
                                 if ids_changed().await {
@@ -863,16 +1021,28 @@ pub fn replicate_live(
                         if ids_changed().await {
                             break;
                         }
-                        deadline = tokio::time::Instant::now() + poll_interval;
+                        deadline = deadline_after(poll_interval);
                     }
-                    _ = cancel_clone.cancelled() => break 'live,
                 }
             }
         }
+    };
 
-        // Emit a single terminal Complete on exit.
-        if let Some(result) = last_result {
-            let _ = tx.send(ReplicationEvent::Complete(result)).await;
+    tokio::spawn(async move {
+        let cancelled = tokio::select! {
+            biased;
+            _ = cancelled.cancelled() => true,
+            _ = run => false,
+        };
+        // `select!` dropped `run`, and with it the adapters.
+        let progress = Arc::into_inner(progress).expect("`run` had the only other reference");
+        let result = if cancelled {
+            Some(progress.into_cancelled())
+        } else {
+            progress.into_last_pass()
+        };
+        if let Some(result) = result {
+            complete.send(ReplicationEvent::Complete(result));
         }
     });
 
@@ -924,7 +1094,8 @@ pub struct ReplicationHandle {
 }
 
 impl ReplicationHandle {
-    /// Cancel the live replication.
+    /// Cancel the live replication. It stops at once, even in the middle of
+    /// a request; see [`replicate_live`] for what that leaves behind.
     pub fn cancel(&self) {
         self.cancel.cancel();
     }
@@ -2098,6 +2269,12 @@ mod tests {
         /// The n-th `bulk_docs` call (1-based) fails as a whole, like a
         /// connection reset.
         bulk_docs_fails_on_call: Option<usize>,
+        /// The n-th `bulk_get` call (1-based) is never answered.
+        bulk_get_stalls_on_call: Option<usize>,
+        /// The calls a replication makes let other tasks run first.
+        yields: bool,
+        /// `bulk_docs` takes this long.
+        bulk_docs_delay: Option<Duration>,
         /// `get_local` fails with this error.
         get_local_error: Option<fn() -> RouchError>,
         /// `put_local` fails with this error.
@@ -2115,6 +2292,7 @@ mod tests {
         inner: MemoryAdapter,
         faults: std::sync::Mutex<Faults>,
         bulk_docs_calls: std::sync::atomic::AtomicUsize,
+        bulk_get_calls: std::sync::atomic::AtomicUsize,
         changes_calls: std::sync::atomic::AtomicUsize,
     }
 
@@ -2124,6 +2302,7 @@ mod tests {
                 inner,
                 faults: std::sync::Mutex::new(faults),
                 bulk_docs_calls: std::sync::atomic::AtomicUsize::new(0),
+                bulk_get_calls: std::sync::atomic::AtomicUsize::new(0),
                 changes_calls: std::sync::atomic::AtomicUsize::new(0),
             }
         }
@@ -2134,7 +2313,11 @@ mod tests {
     }
 
     impl Faulty {
-        fn check_online(&self) -> Result<()> {
+        async fn check_online(&self) -> Result<()> {
+            let yields = self.faults.lock().unwrap().yields;
+            if yields {
+                tokio::task::yield_now().await;
+            }
             match self.faults.lock().unwrap().offline_id {
                 Some(_) => Err(RouchError::DatabaseError("offline".into())),
                 None => Ok(()),
@@ -2145,7 +2328,7 @@ mod tests {
     #[async_trait::async_trait]
     impl Adapter for Faulty {
         async fn info(&self) -> Result<DbInfo> {
-            self.check_online()?;
+            self.check_online().await?;
             self.inner.info().await
         }
         async fn id(&self) -> Result<String> {
@@ -2162,12 +2345,16 @@ mod tests {
             docs: Vec<Document>,
             opts: BulkDocsOptions,
         ) -> Result<Vec<DocResult>> {
-            self.check_online()?;
+            self.check_online().await?;
             let call = 1 + self
                 .bulk_docs_calls
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if self.faults.lock().unwrap().bulk_docs_fails_on_call == Some(call) {
                 return Err(RouchError::DatabaseError("connection reset".into()));
+            }
+            let delay = self.faults.lock().unwrap().bulk_docs_delay;
+            if let Some(delay) = delay {
+                tokio::time::sleep(delay).await;
             }
             let write_error = self.faults.lock().unwrap().write_error.clone();
             let Some((bad_id, error)) = write_error else {
@@ -2186,17 +2373,23 @@ mod tests {
             self.inner.all_docs(opts).await
         }
         async fn changes(&self, opts: ChangesOptions) -> Result<ChangesResponse> {
-            self.check_online()?;
+            self.check_online().await?;
             self.changes_calls
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.inner.changes(opts).await
         }
         async fn revs_diff(&self, revs: HashMap<String, Vec<String>>) -> Result<RevsDiffResponse> {
-            self.check_online()?;
+            self.check_online().await?;
             self.inner.revs_diff(revs).await
         }
         async fn bulk_get(&self, docs: Vec<BulkGetItem>) -> Result<BulkGetResponse> {
-            self.check_online()?;
+            self.check_online().await?;
+            let call = 1 + self
+                .bulk_get_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.faults.lock().unwrap().bulk_get_stalls_on_call == Some(call) {
+                std::future::pending::<()>().await;
+            }
             let supersede = self.faults.lock().unwrap().supersede_on_bulk_get.take();
             if let Some(id) = supersede {
                 let current = self.inner.get(&id, GetOptions::default()).await?;
@@ -2263,14 +2456,14 @@ mod tests {
             self.inner.remove_attachment(doc_id, att_id, rev).await
         }
         async fn get_local(&self, id: &str) -> Result<serde_json::Value> {
-            self.check_online()?;
+            self.check_online().await?;
             if let Some(error) = self.faults.lock().unwrap().get_local_error {
                 return Err(error());
             }
             self.inner.get_local(id).await
         }
         async fn put_local(&self, id: &str, doc: serde_json::Value) -> Result<()> {
-            self.check_online()?;
+            self.check_online().await?;
             {
                 let mut faults = self.faults.lock().unwrap();
                 if let Some(error) = faults.put_local_error {
@@ -3336,5 +3529,413 @@ mod tests {
             matches!(events.last(), Some(ReplicationEvent::Complete(r)) if r.ok),
             "{events:?}"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Cancelling in the middle of something
+    // -----------------------------------------------------------------------
+
+    async fn numbered_docs(n: usize) -> MemoryAdapter {
+        let db = MemoryAdapter::new("source");
+        for i in 0..n {
+            put_doc(&db, &format!("d{i:04}"), serde_json::json!({ "i": i })).await;
+        }
+        db
+    }
+
+    async fn doc_count(db: &dyn Adapter) -> u64 {
+        db.info().await.unwrap().doc_count
+    }
+
+    /// Wait (bounded) until `released` holds.
+    async fn eventually(what: &str, released: impl Fn() -> bool) {
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !released() {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{what}"));
+    }
+
+    /// The result of the only `Complete`, which must be the last event.
+    fn only_complete(events: &[ReplicationEvent]) -> &ReplicationResult {
+        let completes = events
+            .iter()
+            .filter(|e| matches!(e, ReplicationEvent::Complete(_)))
+            .count();
+        assert_eq!(completes, 1, "{events:?}");
+        match events.last() {
+            Some(ReplicationEvent::Complete(result)) => result,
+            _ => panic!("Complete is not the last event: {events:?}"),
+        }
+    }
+
+    fn one_by_one() -> ReplicationOptions {
+        ReplicationOptions {
+            live: true,
+            batch_size: 1,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn stopping_does_not_wait_for_a_request_that_never_answers() {
+        for (stalled_call, by_drop) in [(1, false), (1, true), (3, false), (3, true)] {
+            let source = Arc::new(Faulty::new(
+                numbered_docs(5).await,
+                Faults {
+                    bulk_get_stalls_on_call: Some(stalled_call),
+                    ..Default::default()
+                },
+            ));
+            let released = Arc::downgrade(&source);
+            let target = Arc::new(MemoryAdapter::new("target"));
+            let (mut rx, handle) = replicate_live(source.clone(), target.clone(), one_by_one());
+            eventually("bulk_get was not called", || {
+                source
+                    .bulk_get_calls
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    == stalled_call
+            })
+            .await;
+            drop(source);
+
+            if by_drop {
+                drop(handle);
+            } else {
+                handle.cancel();
+            }
+            eventually("the source is still in use", || {
+                released.upgrade().is_none()
+            })
+            .await;
+
+            let events = remaining_events(&mut rx).await;
+            let result = only_complete(&events);
+            // The batches before the stalled one, and only those.
+            let finished = stalled_call as u64 - 1;
+            assert!(result.ok, "{result:?}");
+            assert_eq!(
+                (result.docs_read, result.docs_written, &result.last_seq),
+                (finished, finished, &Seq::Num(finished))
+            );
+            assert!(
+                !events
+                    .iter()
+                    .any(|e| matches!(e, ReplicationEvent::Error(_)))
+            );
+            assert_eq!(doc_count(target.as_ref()).await, finished);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cancel_before_any_batch_reports_the_starting_sequence() {
+        let source = Arc::new(Faulty::new(
+            numbered_docs(5).await,
+            Faults {
+                bulk_get_stalls_on_call: Some(1),
+                ..Default::default()
+            },
+        ));
+        let (mut rx, handle) = replicate_live(
+            source,
+            Arc::new(MemoryAdapter::new("target")),
+            ReplicationOptions {
+                since: Some(Seq::Num(2)),
+                ..one_by_one()
+            },
+        );
+        assert!(wait_for(&mut rx, |e| matches!(e, ReplicationEvent::Active)).await);
+        handle.cancel();
+        let events = remaining_events(&mut rx).await;
+        let result = only_complete(&events);
+        assert_eq!((result.docs_read, &result.last_seq), (0, &Seq::Num(2)));
+
+        // Even when the replication had no time to start.
+        let (mut rx, handle) = replicate_live(
+            Arc::new(MemoryAdapter::new("source")),
+            Arc::new(MemoryAdapter::new("target")),
+            ReplicationOptions {
+                since: Some(Seq::Num(7)),
+                ..one_by_one()
+            },
+        );
+        handle.cancel();
+        let events = remaining_events(&mut rx).await;
+        assert_eq!(only_complete(&events).last_seq, Seq::Num(7));
+    }
+
+    #[tokio::test]
+    async fn cancel_stops_a_replication_that_never_catches_up() {
+        let source = Arc::new(MemoryAdapter::new("source"));
+        let target = Arc::new(Faulty::new(
+            MemoryAdapter::new("target"),
+            Faults {
+                bulk_docs_delay: Some(Duration::from_millis(20)),
+                ..Default::default()
+            },
+        ));
+        let writer = tokio::spawn({
+            let source = source.clone();
+            async move {
+                for i in 0..u32::MAX {
+                    put_doc(source.as_ref(), &format!("w{i}"), serde_json::json!({})).await;
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            }
+        });
+        let (mut rx, handle) = replicate_live(source.clone(), target.clone(), one_by_one());
+        let mut copied = 0;
+        while copied < 5 {
+            if let ReplicationEvent::Change { .. } = rx.recv().await.unwrap() {
+                copied += 1;
+            }
+        }
+        handle.cancel();
+        let events = tokio::time::timeout(Duration::from_secs(1), remaining_events(&mut rx))
+            .await
+            .expect("the replication did not stop");
+        only_complete(&events);
+
+        // The writer goes on, and nothing more is copied.
+        let count = doc_count(&target.inner).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!writer.is_finished());
+        assert_eq!(doc_count(&target.inner).await, count);
+        writer.abort();
+    }
+
+    #[tokio::test]
+    async fn cancel_is_observed_while_the_event_channel_is_full() {
+        let source = Arc::new(numbered_docs(200).await);
+        let target = Arc::new(MemoryAdapter::new("target"));
+        let released = (Arc::downgrade(&source), Arc::downgrade(&target));
+        let reader = target.clone();
+        let (mut rx, handle) = replicate_live(source, target, one_by_one());
+        // Active and 63 changes fill the channel.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while rx.len() < 64 || doc_count(reader.as_ref()).await < 64 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the channel did not fill up");
+
+        handle.cancel();
+        eventually("the source is still in use", || {
+            released.0.upgrade().is_none()
+        })
+        .await;
+        assert_eq!(released.1.strong_count(), 1, "the target is still in use");
+
+        // Draining the channel does not resume the copy.
+        let events = remaining_events(&mut rx).await;
+        assert_eq!(events.len(), 65);
+        assert_eq!(only_complete(&events).docs_written, 63);
+        assert_eq!(doc_count(reader.as_ref()).await, 64);
+    }
+
+    #[tokio::test]
+    async fn a_replication_restarted_after_a_cancel_at_any_point_converges() {
+        let source = Arc::new(numbered_docs(9).await);
+        let mut stops = std::collections::BTreeSet::new();
+        // Each round lets the replication run one step further.
+        for steps in 0..=200 {
+            assert!(steps < 200, "the replication never ends");
+            let target = Arc::new(Faulty::new(
+                MemoryAdapter::new("target"),
+                Faults {
+                    yields: true,
+                    ..Default::default()
+                },
+            ));
+            let opts = || ReplicationOptions {
+                batch_size: 2,
+                ..one_by_one()
+            };
+            let (mut rx, handle) = replicate_live(source.clone(), target.clone(), opts());
+            for _ in 0..steps {
+                tokio::task::yield_now().await;
+            }
+            handle.cancel();
+            let events = remaining_events(&mut rx).await;
+            let cancelled = only_complete(&events).clone();
+            let stored = doc_count(&target.inner).await;
+            assert!(cancelled.docs_written <= stored, "{cancelled:?}");
+            stops.insert((cancelled.docs_written, stored));
+
+            // The next one resumes after the finished batches.
+            let result = replicate(source.as_ref(), target.as_ref(), opts())
+                .await
+                .unwrap();
+            assert!(result.ok, "{result:?}");
+            assert!(result.docs_read <= 9 - cancelled.docs_read, "{result:?}");
+            assert_eq!(result.docs_written, 9 - stored, "{result:?}");
+            assert_eq!(doc_count(&target.inner).await, 9);
+            if cancelled.docs_written == 9 {
+                break;
+            }
+        }
+        // Between batches, and between a write and its checkpoint.
+        for stop in [(0, 0), (0, 2), (2, 2), (2, 4), (8, 9), (9, 9)] {
+            assert!(stops.contains(&stop), "{stop:?} not in {stops:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cancel_while_retrying_reports_the_failure() {
+        let target = Arc::new(Faulty::new(
+            MemoryAdapter::new("target"),
+            Faults {
+                // The second batch.
+                bulk_docs_fails_on_call: Some(2),
+                ..Default::default()
+            },
+        ));
+        let (mut rx, handle) = replicate_live(
+            Arc::new(numbered_docs(3).await),
+            target,
+            ReplicationOptions {
+                retry: true,
+                back_off_function: Some(Box::new(|_| Duration::MAX)),
+                ..one_by_one()
+            },
+        );
+        assert!(wait_for(&mut rx, |e| matches!(e, ReplicationEvent::Error(_))).await);
+        handle.cancel();
+        let events = remaining_events(&mut rx).await;
+        let result = only_complete(&events);
+        assert!(!result.ok);
+        assert_eq!(result.docs_written, 1);
+        assert_eq!(result.errors.len(), 1, "{:?}", result.errors);
+        assert!(result.errors[0].contains("connection reset"));
+    }
+
+    #[tokio::test]
+    async fn dropping_the_event_receiver_does_not_stop_the_replication() {
+        let source = Arc::new(numbered_docs(100).await);
+        let target = Arc::new(MemoryAdapter::new("target"));
+        let (rx, handle) = replicate_live(source.clone(), target.clone(), one_by_one());
+        drop(rx);
+        put_doc(source.as_ref(), "later", serde_json::json!({})).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while doc_count(target.as_ref()).await < 101 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the replication stopped");
+        put_doc(source.as_ref(), "last", serde_json::json!({})).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while target.get("last", GetOptions::default()).await.is_err() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the replication stopped");
+        drop(handle);
+    }
+
+    // -----------------------------------------------------------------------
+    // Options that cannot make progress as given
+    // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn a_zero_batch_size_means_the_default() {
+        let opts = || ReplicationOptions {
+            batch_size: 0,
+            ..Default::default()
+        };
+        let source = numbered_docs(3).await;
+        let target = MemoryAdapter::new("target");
+        let result = replicate(&source, &target, opts()).await.unwrap();
+        assert!(result.ok);
+        assert_eq!((result.docs_read, result.docs_written), (3, 3));
+
+        let target = MemoryAdapter::new("with events");
+        let (tx, _rx) = mpsc::channel(16);
+        let result = replicate_with_events(&source, &target, opts(), tx)
+            .await
+            .unwrap();
+        assert_eq!(result.docs_written, 3);
+
+        // Live: the existing documents and the later ones.
+        let source = Arc::new(source);
+        let target = Arc::new(MemoryAdapter::new("live"));
+        let (mut rx, _handle) = replicate_live(
+            source.clone(),
+            target.clone(),
+            ReplicationOptions {
+                live: true,
+                ..opts()
+            },
+        );
+        assert!(wait_for(&mut rx, |e| matches!(e, ReplicationEvent::Paused)).await);
+        assert_eq!(doc_count(target.as_ref()).await, 3);
+        put_doc(source.as_ref(), "later", serde_json::json!({})).await;
+        assert!(wait_for(&mut rx, |e| matches!(e, ReplicationEvent::Paused)).await);
+        assert_eq!(doc_count(target.as_ref()).await, 4);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_zero_poll_interval_means_the_default() {
+        let source = Arc::new(Faulty::new(numbered_docs(1).await, Faults::default()));
+        let (rx, handle) = replicate_live(
+            source.clone(),
+            Arc::new(MemoryAdapter::new("target")),
+            ReplicationOptions {
+                live: true,
+                poll_interval: Duration::ZERO,
+                ..Default::default()
+            },
+        );
+        drop(rx);
+        let passes = || {
+            source
+                .changes_calls
+                .load(std::sync::atomic::Ordering::SeqCst)
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let first = passes();
+        assert!(first >= 1);
+        // Virtual time: two polls in the next second, at 500 ms each.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(passes() - first, 2);
+        handle.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_huge_poll_interval_never_polls() {
+        let opts = || ReplicationOptions {
+            live: true,
+            poll_interval: Duration::MAX,
+            ..Default::default()
+        };
+        let sources: [(bool, Arc<dyn Adapter>); 2] = [
+            (true, Arc::new(numbered_docs(2).await)),
+            (false, Arc::new(Quiet(numbered_docs(2).await))),
+        ];
+        for (announces, source) in sources {
+            // A target without notices has its id compared at the interval.
+            let target = Arc::new(Quiet(MemoryAdapter::new("target")));
+            let (mut rx, handle) = replicate_live(source.clone(), target.clone(), opts());
+            assert!(
+                wait_for(&mut rx, |e| matches!(
+                    e,
+                    ReplicationEvent::Change { docs_read: 2, .. }
+                ))
+                .await
+            );
+            put_doc(source.as_ref(), "later", serde_json::json!({})).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let expected = if announces { 3 } else { 2 };
+            assert_eq!(doc_count(target.as_ref()).await, expected);
+            assert!(!rx.is_closed(), "the replication ended");
+
+            handle.cancel();
+            let events = remaining_events(&mut rx).await;
+            assert!(only_complete(&events).ok);
+        }
     }
 }

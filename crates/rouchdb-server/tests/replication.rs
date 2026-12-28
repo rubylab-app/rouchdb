@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use axum::http::StatusCode;
 use common::*;
-use rouchdb::{BulkDocsOptions, Database, Document, ReplicationOptions};
+use rouchdb::{BulkDocsOptions, Database, Document, ReplicationEvent, ReplicationOptions};
 use serde_json::json;
 
 fn bad_request(reason: &str) -> serde_json::Value {
@@ -878,4 +878,70 @@ async fn replication_between_same_named_servers_resumes_from_checkpoints() {
         from.adapter().id().await.unwrap(),
         to.adapter().id().await.unwrap()
     );
+}
+
+#[tokio::test]
+async fn a_zero_batch_size_copies_everything_over_http() {
+    let server_db = Arc::new(Database::memory(DB));
+    seed(&server_db).await;
+    let addr = serve(app_with(server_db.clone(), &config())).await;
+    let remote = Database::http(&format!("http://{addr}/{DB}"));
+    let local = Database::memory("local");
+    let opts = ReplicationOptions {
+        batch_size: 0,
+        ..Default::default()
+    };
+    let result = remote.replicate_to_with_opts(&local, opts).await.unwrap();
+    assert!(result.ok, "{:?}", result.errors);
+    assert_eq!(result.docs_written, 30);
+    assert_same_docs(&server_db, &local).await;
+}
+
+/// The server accepts the `_bulk_get` and never answers it.
+#[tokio::test]
+async fn cancel_does_not_wait_for_a_server_that_does_not_answer() {
+    let server_db = Arc::new(Database::memory(DB));
+    seed(&server_db).await;
+    let gate = Gate::new(true);
+    let held = gate.clone();
+    let app = app_with(server_db, &config()).layer(axum::middleware::from_fn(
+        move |req: axum::extract::Request, next: axum::middleware::Next| {
+            let gate = held.clone();
+            async move {
+                if req.uri().path().ends_with("/_bulk_get") {
+                    gate.pass().await;
+                }
+                next.run(req).await
+            }
+        },
+    ));
+    let addr = serve(app).await;
+    let remote = Database::http(&format!("http://{addr}/{DB}"));
+    let local = Database::memory("local");
+    let (mut rx, handle) = remote.replicate_to_live(
+        &local,
+        ReplicationOptions {
+            live: true,
+            ..Default::default()
+        },
+    );
+    gate.arrival().await;
+    handle.cancel();
+    let events = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        let mut events = Vec::new();
+        while let Some(event) = rx.recv().await {
+            events.push(event);
+        }
+        events
+    })
+    .await
+    .expect("the replication waited for the request");
+    assert!(
+        matches!(
+            events.as_slice(),
+            [ReplicationEvent::Active, ReplicationEvent::Complete(r)] if r.ok && r.docs_read == 0
+        ),
+        "{events:?}"
+    );
+    gate.open();
 }

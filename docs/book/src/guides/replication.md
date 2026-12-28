@@ -120,14 +120,14 @@ let opts = ReplicationOptions {
 
 | Field | Default | Description |
 |-------|---------|-------------|
-| `batch_size` | 100 | Number of documents to process in each replication batch. Smaller values mean more frequent checkpoints. |
+| `batch_size` | 100 | Number of documents to process in each replication batch. Smaller values mean more frequent checkpoints. `0` means the default. |
 | `batches_limit` | 10 | Maximum number of batches to buffer. Controls memory usage for large replications. |
 | `filter` | `None` | Optional `ReplicationFilter` for selective replication. See [Filtered Replication](#filtered-replication). |
 | `since` | `None` | Override the starting sequence instead of reading from checkpoint. Useful for replaying changes from a known point. |
 | `checkpoint` | `true` | Set to `false` to disable checkpoint saving. Each replication will start from the beginning (or `since`). |
 | `live` | `false` | Enable continuous replication that keeps running and picks up new changes. |
 | `retry` | `false` | Automatically retry on network or transient errors (live mode). |
-| `poll_interval` | 500ms | How frequently to poll for new changes in live mode, for a source that cannot announce them (a remote CouchDB), and to check the identity of such a target. A local source (memory, redb) wakes the replication up on each change instead. |
+| `poll_interval` | 500ms | How frequently to poll for new changes in live mode, for a source that cannot announce them (a remote CouchDB), and to check the identity of such a target. A local source (memory, redb) wakes the replication up on each change instead. `Duration::ZERO` means the default; `Duration::MAX` never polls. |
 | `back_off_function` | `None` | Custom backoff function for retries. Receives retry count, returns delay. |
 
 ## Filtered Replication
@@ -339,8 +339,16 @@ handle.cancel();
 
 The `ReplicationHandle` returned by `replicate_to_live()` controls the background replication:
 
-- **`handle.cancel()`** -- Stops the replication gracefully.
+- **`handle.cancel()`** -- Stops the replication at once, even in the middle of a request.
 - **Dropping the handle** also cancels the replication (via `Drop` implementation).
+
+What a cancel leaves behind:
+
+- The batch in flight is abandoned. The checkpoint is written after the documents of each batch, so a new replication resumes from the last finished batch and loses nothing.
+- The last event is always one `Complete`. Its result covers the current (or else the last) pass and counts the batches that finished; the target may also hold documents of the abandoned batch. If the replication was retrying after an error, `ok` is `false` and `errors` has it.
+- A write that a **redb** target had already started still commits, maybe shortly after `Complete`, and the file stays open until then.
+
+**Drain the event receiver, or drop it.** The channel holds 64 events: while it is full, the replication pauses until you read some. A dropped receiver does not stop the replication, it only discards the events.
 
 ### Retry and Backoff
 

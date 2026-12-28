@@ -179,6 +179,8 @@ This distinction is critical for correct replication behavior. When documents ar
 
 **`subscribe` (optional):** an adapter that can announce its changes returns a `tokio::sync::broadcast::Receiver<ChangeNotice>` and sends one `ChangeNotice::new(seq, doc_id)` per changed document once the write is committed (visible to readers); local documents are not announced. The default returns `None`. Live changes streams and live replication wait on these notices and poll `changes` only for adapters without them. The memory and redb adapters implement it; the HTTP adapter does not. Notices are wake-ups: a subscriber that lags (`RecvError::Lagged`) re-reads the changes feed from its last sequence. An adapter that implements it must also send `ChangeNotice::reset()` (`reset: true`) once `destroy` has emptied the database and renewed its `id`: live replication listens for it on both peers, so a target destroyed while the source is idle is refilled. Adapters without notices have their `id` compared every `poll_interval` instead.
 
+**Dropped futures:** any method may be cancelled by dropping its future midway, as a cancelled live replication or a `tokio::time::timeout` does. The database must stay consistent: a write is then either stored completely or not at all, and may still finish in the background.
+
 **When they are called:** `all_docs` is called by `Database::all_docs` and internally by the Mango query engine and map/reduce views. `changes` is called by `Database::changes` and is the starting point of every replication cycle.
 
 ---

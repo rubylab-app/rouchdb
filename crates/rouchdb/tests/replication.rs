@@ -1475,3 +1475,57 @@ async fn validator_unauthorized_is_denied_not_retried() {
     let r2 = local.replicate_to_with_opts(&remote, opts()).await.unwrap();
     assert_eq!(r2.docs_read, 0, "{r2:?}");
 }
+
+// =========================================================================
+// Cancelling a live replication
+// =========================================================================
+
+/// A replication cancelled in the middle of a batch loses nothing: the next
+/// one copies the rest. On redb the batch being written may still land after
+/// the cancel. (The memory adapter is covered step by step in
+/// `rouchdb-replication`.)
+#[tokio::test]
+async fn a_replication_to_redb_restarted_after_a_cancel_converges() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = Database::memory("source");
+    for i in 0..120 {
+        source
+            .put(&format!("doc{i:03}"), serde_json::json!({ "i": i }))
+            .await
+            .unwrap();
+    }
+    let mut interrupted = 0;
+    for round in 0..12u64 {
+        let name = format!("target{round}");
+        let target = Database::open(dir.path().join(&name), &name).unwrap();
+        let (mut rx, handle) = source.replicate_to_live(
+            &target,
+            ReplicationOptions {
+                live: true,
+                batch_size: 5,
+                ..Default::default()
+            },
+        );
+        // Stop after a different number of batches each time, at a different
+        // point of the next one.
+        for _ in 0..=round {
+            rx.recv().await.unwrap();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(round % 4)).await;
+        handle.cancel();
+        let mut last = None;
+        while let Some(event) = rx.recv().await {
+            last = Some(event);
+        }
+        let Some(ReplicationEvent::Complete(result)) = last else {
+            panic!("the last event is {last:?}");
+        };
+        assert!(result.ok, "{:?}", result.errors);
+        interrupted += (result.docs_written < 120) as u32;
+
+        let result = source.replicate_to(&target).await.unwrap();
+        assert!(result.ok, "{:?}", result.errors);
+        assert_same_state(&source, &target).await;
+    }
+    assert!(interrupted > 0, "no replication was interrupted");
+}

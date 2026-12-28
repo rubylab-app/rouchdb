@@ -203,14 +203,14 @@ All replication methods implement the CouchDB replication protocol: checkpoint r
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `batch_size` | `u64` | `100` | Number of documents to process per batch. |
+| `batch_size` | `u64` | `100` | Number of documents to process per batch. `0` means the default. |
 | `batches_limit` | `u64` | `10` | Maximum number of batches to buffer. |
 | `filter` | `Option<ReplicationFilter>` | `None` | Optional filter for selective replication. |
 | `since` | `Option<Seq>` | `None` | Override the starting sequence. Skips checkpoint and starts from this sequence. |
 | `checkpoint` | `bool` | `true` | Set to `false` to disable checkpoint saving/reading. |
 | `live` | `bool` | `false` | Enable continuous replication (used with `replicate_to_live`). |
 | `retry` | `bool` | `false` | Automatically retry on failure (live mode). |
-| `poll_interval` | `Duration` | `500ms` | How often to poll for new changes in live mode when the adapter cannot announce them (`Adapter::subscribe` returns `None`, e.g. HTTP); memory and redb wake the stream up on each change. |
+| `poll_interval` | `Duration` | `500ms` | How often to poll for new changes in live mode when the adapter cannot announce them (`Adapter::subscribe` returns `None`, e.g. HTTP); memory and redb wake the stream up on each change. Zero means the default. |
 | `back_off_function` | `Option<Box<dyn Fn(u32) -> Duration>>` | `None` | Custom backoff function for retries. Receives retry count, returns delay. |
 
 ### ReplicationFilter

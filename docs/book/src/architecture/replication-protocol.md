@@ -260,7 +260,7 @@ pub struct ReplicationOptions {
 }
 ```
 
-- `batch_size` -- number of change events to process per iteration.
+- `batch_size` -- number of change events to process per iteration (`0` means the default).
 - `batches_limit` -- maximum number of batches to buffer (reserved for
   future pipelining).
 - `filter` -- optional filter for selective replication. Supports
@@ -270,7 +270,7 @@ pub struct ReplicationOptions {
   `bulk_get`. `Custom` filters after fetching changes.
 - `live` -- enable continuous replication mode.
 - `retry` -- automatically retry on transient errors in live mode.
-- `poll_interval` -- how often to poll for new changes in live mode, when the source cannot announce them (`Adapter::subscribe`).
+- `poll_interval` -- how often to poll for new changes in live mode, when the source cannot announce them (`Adapter::subscribe`). Zero means the default, and `Duration::MAX` never polls.
 - `back_off_function` -- custom backoff for retries; receives retry count,
   returns delay duration.
 
@@ -347,22 +347,27 @@ continuous loop:
  │    wait: source change notice, or               │
  │    sleep(poll_interval) without notices         │
  │         │                                        │
- │    ┌────▼────┐                                   │
- │    │cancelled?│──yes──→ stop                     │
- │    └────┬────┘                                   │
- │         │ no                                     │
  │         └───────→ loop back                      │
  └─────────────────────────────────────────────────┘
+   cancelled at any point ──→ drop the loop, emit Complete
 ```
 
 Key implementation details:
 
 - **`CancellationToken`** from `tokio_util` controls the loop. The caller
   receives a `ReplicationHandle` that wraps the token. Calling
-  `handle.cancel()` or dropping the handle stops the loop.
+  `handle.cancel()` or dropping the handle stops the loop wherever it is:
+  the task races the loop against the token and drops it, with any request in
+  flight, and then releases both adapters. A batch in flight is abandoned;
+  the checkpoint is written after its documents and replicated writes are
+  idempotent, so the state is the same as after a lost connection. A redb
+  write that already started still commits, maybe after `Complete`.
 - **Event channel:** A `tokio::sync::mpsc::Sender<ReplicationEvent>`
   streams progress events (`Active`, `Change`, `Complete`, `Paused`,
-  `Error`, `Warning`) to the caller.
+  `Error`, `Warning`) to the caller. It holds 64 events, and a full channel
+  pauses the replication, so the receiver has to be drained or dropped. One
+  more slot is reserved for the `Complete` that follows a cancel, which counts
+  the finished batches.
 - **Retry with backoff:** When `retry: true` and an error occurs, the loop
   sleeps for `back_off_function(retry_count)` before retrying. The retry
   counter resets after a successful cycle.
