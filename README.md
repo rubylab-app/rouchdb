@@ -9,7 +9,7 @@ RouchDB is the Rust equivalent of [PouchDB](https://pouchdb.com/) — it stores 
 [![CI](https://github.com/rubylab-app/rouchdb/actions/workflows/ci.yml/badge.svg)](https://github.com/rubylab-app/rouchdb/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-> **Upgrading from 0.4?** 0.5 does not open `.redb` files written by 0.4 until you upgrade them once, with `rouchdb migrate app.redb` (which writes a verified backup first; `--dry-run` only reads the file) or `Database::open_with` + `UpgradePolicy::WithBackup`, with about three times the file size of free disk space; afterwards 0.4 cannot open them. The first `compact()` after the upgrade deletes old revision bodies. Read the [migration guide](https://github.com/rubylab-app/rouchdb/blob/main/docs/book/src/upgrading/0.4-to-0.5.md#redb-files-upgrade-once-explicitly).
+> **Upgrading from 0.5 or earlier?** 0.6 does not open the `.redb` files of older versions until you upgrade them once, with `rouchdb migrate app.redb` (which writes a verified backup first; `--dry-run` only reads the file) or `Database::open_with` + `UpgradePolicy::WithBackup`. Afterwards older versions cannot open them. Read the [migration guide](https://github.com/rubylab-app/rouchdb/blob/main/docs/book/src/upgrading/0.5-to-0.6.md#redb-files-convert-once-explicitly) and, from 0.4, [its own guide](https://github.com/rubylab-app/rouchdb/blob/main/docs/book/src/upgrading/0.4-to-0.5.md) too: the first `compact()` after upgrading a 0.4 file deletes old revision bodies.
 
 ## Features
 
@@ -39,7 +39,7 @@ serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
-Requires Rust 1.88 or newer.
+Requires Rust 1.90 or newer.
 
 ```rust
 use rouchdb::Database;
@@ -294,7 +294,7 @@ failure (including a `replicate` or `import` that only partly succeeded).
 ```bash
 rouchdb replicate mydb.redb http://admin:password@localhost:5984/mydb  # Sync
 rouchdb compact mydb.redb                                              # Compact
-rouchdb migrate mydb.redb                  # Upgrade a file written by rouchdb 0.4 (backup first)
+rouchdb migrate mydb.redb                  # Upgrade a file written by rouchdb 0.5 or earlier (backup first)
 ```
 
 To keep the CouchDB password out of shell history and `ps`, `replicate` reads
@@ -326,7 +326,7 @@ RouchDB is a workspace of 13 crates. The first nine and `rouchdb-cli` are publis
 | `rouchdb-server` | CouchDB-compatible HTTP server with Fauxton (not published) |
 | `rouchdb-cli` | Command-line tool for database inspection and CRUD |
 | `rouchdb-bench` | Criterion benchmarks (not published) |
-| `rouchdb-compat-tests` | Cross-version tests against rouchdb 0.4.0 from crates.io (not published) |
+| `rouchdb-compat-tests` | Cross-version tests against rouchdb 0.4.0 and 0.5.1 from crates.io (not published) |
 
 ## Documentation
 

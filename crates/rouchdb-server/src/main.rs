@@ -108,13 +108,13 @@ struct Cli {
     )]
     session_timeout: u64,
 
-    /// Upgrade a database file written by rouchdb 0.4 or earlier before
+    /// Upgrade a database file written by rouchdb 0.5 or earlier before
     /// serving it, after writing a verified backup to
-    /// `<path>.rouchdb-0.4.bak` (without this flag such a file is refused
-    /// and left untouched). Afterwards rouchdb 0.4 cannot open the file.
-    /// Needs about three times the file size of free disk space. (A file of
-    /// a 0.5 development build is always upgraded, after a backup to
-    /// `<path>.rouchdb-0.5-pre.bak`.)
+    /// `<path>.rouchdb-0.5.bak` (`<path>.rouchdb-0.4.bak` for a file of
+    /// rouchdb 0.4 or earlier). Without this flag such a file is refused and
+    /// left untouched. Afterwards older versions cannot open the file. Needs
+    /// about twice the file size of free disk space (three times for a file
+    /// of rouchdb 0.4 or earlier).
     #[arg(long)]
     upgrade: bool,
 }
@@ -199,7 +199,7 @@ async fn run(cli: Cli) {
     let db = match RedbAdapter::open_with(&cli.path, &db_name, options) {
         Ok(adapter) => {
             // The report ends with the advice that fits it (backup or not,
-            // 0.4 or development-build file).
+            // which version wrote the file).
             if let Some(report) = adapter.upgrade_report() {
                 eprintln!("{report}");
             }

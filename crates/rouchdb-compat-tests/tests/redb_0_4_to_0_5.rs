@@ -530,13 +530,14 @@ fn open_0_4(path: &Path) -> Result<RedbAdapter04, String> {
     RedbAdapter04::open(path, "compat").map_err(|e| e.to_string())
 }
 
-/// 0.4 must fail to open the file, saying which version it needs, and
-/// leave it exactly as it was.
+/// 0.4 must fail to open the file, and leave it exactly as it was.
 fn assert_0_4_refuses(path: &Path) {
-    let before = snapshot(path);
-    let err = open_0_4(path).err().expect("0.4 must not open a 0.5 file");
-    assert!(err.contains("requires rouchdb >= 0.5"), "{err}");
-    assert_eq!(snapshot(path), before, "0.4 wrote to a 0.5 file");
+    let before = std::fs::read(path).unwrap();
+    // Its version of redb does not know the file format, and panics.
+    let opened = std::panic::catch_unwind(|| open_0_4(path).is_ok());
+    assert!(!matches!(opened, Ok(true)), "0.4 opened a newer file");
+    let after = std::fs::read(path).unwrap();
+    assert!(after == before, "0.4 wrote to a newer file");
 }
 
 // ---------------------------------------------------------------------------

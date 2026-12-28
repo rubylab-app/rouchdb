@@ -1494,6 +1494,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "redb"
+version = "4.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "096b1dd5ec053c9c2a5a26a93aafeadf73ebcb710ea54dc3151f17a8e20535ef"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "regex"
 version = "1.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1638,7 +1647,7 @@ dependencies = [
  "async-trait",
  "base64",
  "md-5",
- "redb",
+ "redb 2.6.3",
  "rouchdb-core 0.4.0",
  "serde",
  "serde_json",
@@ -1653,11 +1662,29 @@ dependencies = [
  "async-trait",
  "base64",
  "md-5",
- "redb",
+ "redb 2.6.3",
+ "redb 4.6.0",
  "rouchdb-core 0.5.1",
  "serde",
  "serde_json",
  "tempfile",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "rouchdb-adapter-redb"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "13f7bd3efa81606f6b571c5595877ca98a86467eb2d7e9999e1db92802ff9176"
+dependencies = [
+ "async-trait",
+ "base64",
+ "md-5",
+ "redb 2.6.3",
+ "rouchdb-core 0.5.1 (registry+https://github.com/rust-lang/crates.io-index)",
+ "serde",
+ "serde_json",
  "tokio",
  "uuid",
 ]
@@ -1695,7 +1722,7 @@ dependencies = [
  "base64",
  "clap",
  "predicates",
- "redb",
+ "redb 2.6.3",
  "reqwest",
  "rouchdb",
  "rouchdb-core 0.5.1",
@@ -1709,11 +1736,13 @@ dependencies = [
 name = "rouchdb-compat-tests"
 version = "0.5.1"
 dependencies = [
- "redb",
+ "redb 2.6.3",
  "rouchdb-adapter-redb 0.4.0",
  "rouchdb-adapter-redb 0.5.1",
+ "rouchdb-adapter-redb 0.5.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "rouchdb-core 0.4.0",
  "rouchdb-core 0.5.1",
+ "rouchdb-core 0.5.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "serde_json",
  "tempfile",
  "tokio",
@@ -1740,6 +1769,21 @@ dependencies = [
  "base64",
  "md-5",
  "proptest",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "rouchdb-core"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eaa31dd9286ddcb8de093ce764956c1e30a4366fa809e9cb9b9691c9a7a86577"
+dependencies = [
+ "async-trait",
+ "base64",
+ "md-5",
  "serde",
  "serde_json",
  "thiserror",

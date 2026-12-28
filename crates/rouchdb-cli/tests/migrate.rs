@@ -1,4 +1,4 @@
-//! `rouchdb migrate` and the refusal of files written by rouchdb <= 0.4.
+//! `rouchdb migrate` and the refusal of files written by older versions.
 
 use std::path::Path;
 
@@ -57,7 +57,7 @@ fn legacy_file_is_refused_with_a_hint_then_migrated() {
         .args(["info", p])
         .assert()
         .failure()
-        .stderr(predicate::str::contains("rouchdb 0.4 or earlier"))
+        .stderr(predicate::str::contains("rouchdb 0.5 or earlier"))
         .stderr(predicate::str::contains("rouchdb migrate "))
         .stderr(predicate::str::contains("RedbAdapter::upgrade"))
         .stderr(predicate::str::contains("rouchdb migrate --dry-run "));
@@ -103,7 +103,7 @@ fn legacy_file_is_refused_with_a_hint_then_migrated() {
         .success()
         .stdout(predicate::str::contains("already current"));
 
-    // The backup is still a 0.4 file: 0.5 refuses it too.
+    // The backup is still a 0.4 file, which is refused.
     rouchdb()
         .args(["info", backup.to_str().unwrap()])
         .assert()

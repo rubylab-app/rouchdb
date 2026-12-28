@@ -251,19 +251,19 @@ jobs:
         run: cargo bench --workspace --locked --bench core_ops --bench revtree -- --test
 
   msrv:
-    name: MSRV (1.88)
+    name: MSRV (1.90)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
       # Overrides rust-toolchain.toml. Keep in sync with `rust-version` in
       # the root Cargo.toml.
-      RUSTUP_TOOLCHAIN: "1.88.0"
+      RUSTUP_TOOLCHAIN: "1.90.0"
     steps:
       - uses: actions/checkout@v5
 
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.88.0"
+          toolchain: "1.90.0"
 
       - uses: Swatinem/rust-cache@v2
 

@@ -1,7 +1,7 @@
 //! On-disk format management: recognizing which version wrote a file, the
-//! format guard that keeps older rouchdb versions out of files they would
-//! misread, the explicit upgrade of files written by rouchdb <= 0.4, and the
-//! verified backup taken before upgrading.
+//! format guard that keeps rouchdb 0.4 and earlier out of files they would
+//! misread, the explicit upgrade of files written by rouchdb 0.5 or earlier,
+//! and the verified backup taken before upgrading.
 //!
 //! # Why a guard
 //!
@@ -22,26 +22,30 @@
 //!
 //! # How an upgrade runs
 //!
-//! 1. Everything the upgrade will do is worked out from a read transaction
-//!    (`analyze`): the report, and a plan of the writes. A file the upgrade
-//!    would refuse is refused here, before any backup is written. A dry run
-//!    stops here, so it never writes to the file.
-//! 2. The backup, if any, is written and verified (`backup_logical`).
-//! 3. The plan is applied in one write transaction with two-phase commit
-//!    (`apply`): the file is upgraded completely or not at all.
+//! rouchdb 0.5 and earlier used redb 2, whose files redb 4 refuses, so an
+//! upgrade writes a new file:
+//!
+//! 1. The old file is opened with redb 2 in a way that cannot modify it (see
+//!    `old_file`). Everything the upgrade will do is worked out from it: for
+//!    a file of rouchdb 0.4 or earlier, the report and a plan of the writes
+//!    (`analyze`). A file the upgrade would refuse is refused here, before
+//!    any backup is written. A dry run stops here.
+//! 2. The backup, if any, is written and verified (`back_up`).
+//! 3. Every table is copied to a new file next to the old one, compared with
+//!    the original, and the plan, if any, is applied to the copy
+//!    (`write_new_file`).
+//! 4. The new file, complete and durable, is renamed over the old one
+//!    (`convert`). Until then the old file is as it was.
 
-use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use redb::{
-    MultimapTableHandle, ReadOnlyTable, ReadTransaction, TableError, TableHandle, WriteTransaction,
-};
-use rouchdb_core::merge::merge_tree;
-use rouchdb_core::rev_tree::root_to_leaf;
+use redb::{MultimapTableHandle, ReadTransaction, TableError, TableHandle, WriteTransaction};
 
+use super::analyze::{Plan, analyze};
+use super::durable_file::Opened;
+use super::old_file::OldFile;
 use super::*;
 
 /// The type name of the format guard's values.
@@ -60,38 +64,44 @@ pub(crate) const FORMAT_GUARD_TYPE_NAME: &str =
 #[derive(Debug)]
 pub(crate) struct FormatGuard;
 
-impl redb::Value for FormatGuard {
-    type SelfType<'a>
-        = FormatGuard
-    where
-        Self: 'a;
-    type AsBytes<'a>
-        = [u8; 0]
-    where
-        Self: 'a;
+macro_rules! impl_format_guard {
+    ($redb:ident) => {
+        impl $redb::Value for FormatGuard {
+            type SelfType<'a>
+                = FormatGuard
+            where
+                Self: 'a;
+            type AsBytes<'a>
+                = [u8; 0]
+            where
+                Self: 'a;
 
-    fn fixed_width() -> Option<usize> {
-        Some(0)
-    }
+            fn fixed_width() -> Option<usize> {
+                Some(0)
+            }
 
-    fn from_bytes<'a>(_data: &'a [u8]) -> FormatGuard
-    where
-        Self: 'a,
-    {
-        FormatGuard
-    }
+            fn from_bytes<'a>(_data: &'a [u8]) -> FormatGuard
+            where
+                Self: 'a,
+            {
+                FormatGuard
+            }
 
-    fn as_bytes<'a, 'b: 'a>(_value: &'a FormatGuard) -> [u8; 0]
-    where
-        Self: 'b,
-    {
-        []
-    }
+            fn as_bytes<'a, 'b: 'a>(_value: &'a FormatGuard) -> [u8; 0]
+            where
+                Self: 'b,
+            {
+                []
+            }
 
-    fn type_name() -> redb::TypeName {
-        redb::TypeName::new(FORMAT_GUARD_TYPE_NAME)
-    }
+            fn type_name() -> $redb::TypeName {
+                $redb::TypeName::new(FORMAT_GUARD_TYPE_NAME)
+            }
+        }
+    };
 }
+impl_format_guard!(redb);
+impl_format_guard!(redb2);
 
 /// The format guard: the `metadata` table of a 0.5 file (see the module
 /// documentation). NEVER CHANGE its name or types.
@@ -123,6 +133,9 @@ pub const REPORT_SAMPLE: usize = 50;
 /// so a large cache buys nothing.
 const UPGRADE_CACHE_BYTES: usize = 32 * 1024 * 1024;
 
+/// What the name of the file an upgrade is writing ends with.
+const NEW_FILE_SUFFIX: &str = ".rouchdb-upgrading";
+
 // ---------------------------------------------------------------------------
 // Public API types
 // ---------------------------------------------------------------------------
@@ -131,23 +144,21 @@ const UPGRADE_CACHE_BYTES: usize = 32 * 1024 * 1024;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum UpgradePolicy {
-    /// Refuse files written by rouchdb <= 0.4 with
+    /// Refuse files written by rouchdb 0.5 or earlier with
     /// [`RouchError::UpgradeRequired`], without modifying them (the
-    /// default). Files written by unreleased 0.5 development builds, which
-    /// rouchdb 0.4 cannot open anyway, are upgraded as with
-    /// `WithBackup(None)`.
+    /// default).
     #[default]
     Refuse,
-    /// Upgrade after writing a verified backup of the file: to the given
-    /// path, or next to the file, to `<file>.rouchdb-0.4.bak` (a complete
-    /// copy that rouchdb 0.4 can still open) or, for a file written by a 0.5
-    /// development build, to `<file>.rouchdb-0.5-pre.bak` (a copy of that
-    /// file, which rouchdb 0.4 cannot open). The upgrade is refused if the
-    /// backup path already exists.
+    /// Upgrade after writing a verified backup, an exact copy of the file
+    /// that the version which wrote it can still open: to the given path, or
+    /// next to the file, to `<file>.rouchdb-0.5.bak`, or
+    /// `<file>.rouchdb-0.4.bak` for a file written by rouchdb 0.4 or earlier
+    /// (`<file>.rouchdb-0.5-pre.bak` for an unreleased 0.5 development
+    /// build). The upgrade is refused if the backup path already exists.
     WithBackup(Option<PathBuf>),
-    /// Upgrade in place without a backup. The upgrade itself is atomic (it
-    /// commits completely or not at all), but afterwards the file can no
-    /// longer be opened by rouchdb 0.4.
+    /// Upgrade without a backup. The upgrade itself is atomic (the file is
+    /// replaced completely or not at all), but afterwards older versions of
+    /// rouchdb can no longer open the file, and there is no way back.
     InPlaceNoBackup,
 }
 
@@ -160,7 +171,7 @@ pub struct OpenOptions {
 }
 
 impl OpenOptions {
-    /// The defaults: files written by rouchdb <= 0.4 are refused.
+    /// The defaults: files written by rouchdb 0.5 or earlier are refused.
     pub fn new() -> Self {
         Self::default()
     }
@@ -179,13 +190,14 @@ pub enum StoredFormat {
     /// Written by rouchdb 0.1 - 0.4.
     Legacy,
     /// Written by an unreleased 0.5 development build (on-disk `schema` 1 or
-    /// 2 without the format guard). Upgraded automatically on open, after a
-    /// backup to `<file>.rouchdb-0.5-pre.bak` unless
-    /// [`UpgradePolicy::InPlaceNoBackup`] is chosen.
+    /// 2 without the format guard).
     PreRelease {
         /// The schema number recorded in the file.
         schema: u32,
     },
+    /// Written by rouchdb 0.5: the tables of the current format, in a file
+    /// of redb 2.
+    V05,
     /// Already in the current format.
     Current,
 }
@@ -222,9 +234,8 @@ pub struct UpgradeReport {
     pub upgraded: bool,
     /// Where the backup was written, if one was.
     pub backup: Option<PathBuf>,
-    /// Size of the file before the upgrade, in bytes. The upgrade needs
-    /// about twice this much free disk space, and about three times with a
-    /// backup (see the [`fmt::Display`] output).
+    /// Size of the file before the upgrade, in bytes. How much free disk
+    /// space the upgrade needs depends on it: see the [`fmt::Display`] output.
     pub file_size: u64,
     /// Live documents.
     pub doc_count: u64,
@@ -299,7 +310,7 @@ pub struct UpgradeReport {
 }
 
 impl UpgradeReport {
-    fn new(path: &Path, from: StoredFormat) -> Self {
+    pub(crate) fn new(path: &Path, from: StoredFormat) -> Self {
         UpgradeReport {
             path: path.to_path_buf(),
             from,
@@ -352,6 +363,7 @@ impl fmt::Display for UpgradeReport {
             StoredFormat::PreRelease { schema } => {
                 format!("a 0.5 development build (schema {})", schema)
             }
+            StoredFormat::V05 => "rouchdb 0.5".to_string(),
             StoredFormat::Current => "the current format".to_string(),
         };
         writeln!(f, "file: {}", self.path.display())?;
@@ -372,6 +384,13 @@ impl fmt::Display for UpgradeReport {
         )?;
         if self.from == StoredFormat::Current {
             return Ok(());
+        }
+        if self.from == StoredFormat::V05 {
+            // The rest counts what changes in older files.
+            for warning in &self.warnings {
+                write!(f, "\nwarning: {}", warning)?;
+            }
+            return self.write_notes(f);
         }
         writeln!(f)?;
         writeln!(
@@ -447,19 +466,18 @@ impl UpgradeReport {
     /// The advice after the facts, which depends on whether this was a dry
     /// run, on the backup and on who wrote the file.
     fn write_notes(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.from == StoredFormat::V05 {
+            return self.write_notes_v05(f);
+        }
         let legacy = self.from == StoredFormat::Legacy;
         writeln!(f)?;
         if !self.upgraded {
-            let schema = match self.from {
-                StoredFormat::PreRelease { schema } => schema,
-                _ => 0,
-            };
             writeln!(f)?;
             writeln!(
                 f,
                 "Disk space: the upgrade needs about twice the file size free (about {}): \
-                 redb copies what it changes and commits in two phases. The backup, written \
-                 by default, needs about the file size again: about three times the file \
+                 it writes a new file, which replaces the old one. The backup, written by \
+                 default, needs about the file size again: about three times the file \
                  size (about {}) free when backing up.",
                 human_size(self.file_size.saturating_mul(2)),
                 human_size(self.file_size.saturating_mul(3))
@@ -467,7 +485,7 @@ impl UpgradeReport {
             write!(
                 f,
                 "Backup: unless told otherwise the upgrade first writes a verified backup to {}",
-                default_backup_path(&self.path, schema).display()
+                default_backup_path(&self.path, self.from).display()
             )?;
             if legacy {
                 writeln!(
@@ -526,6 +544,42 @@ impl UpgradeReport {
     }
 }
 
+impl UpgradeReport {
+    /// [`write_notes`](Self::write_notes) for a file written by rouchdb 0.5,
+    /// whose contents do not change.
+    fn write_notes_v05(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(f)?;
+        writeln!(f)?;
+        if !self.upgraded {
+            return write!(
+                f,
+                "Disk space: the upgrade writes a new file, which replaces the old one, and \
+                 needs about the file size free (about {}). The backup, written by default, \
+                 needs as much again.\n\
+                 Backup: unless told otherwise the upgrade first writes a verified backup to \
+                 {}, which rouchdb 0.5 can still open.\n\
+                 WARNING: after the upgrade rouchdb 0.5 and earlier can no longer open this \
+                 file.",
+                human_size(self.file_size),
+                default_backup_path(&self.path, self.from).display()
+            );
+        }
+        write!(
+            f,
+            "WARNING: rouchdb 0.5 and earlier can no longer open this file. "
+        )?;
+        match &self.backup {
+            Some(backup) => write!(
+                f,
+                "The backup ({}) is an exact copy of the file as it was, and still opens in \
+                 rouchdb 0.5: keep it until you are sure that you will not go back.",
+                backup.display()
+            ),
+            None => write!(f, "No backup was written."),
+        }
+    }
+}
+
 fn sample_suffix(ids: &[String]) -> String {
     if ids.is_empty() {
         String::new()
@@ -534,7 +588,7 @@ fn sample_suffix(ids: &[String]) -> String {
     }
 }
 
-fn push_sample(sample: &mut Vec<String>, id: &str) {
+pub(crate) fn push_sample(sample: &mut Vec<String>, id: &str) {
     if sample.len() < REPORT_SAMPLE {
         sample.push(id.to_string());
     }
@@ -547,13 +601,11 @@ fn push_sample(sample: &mut Vec<String>, id: &str) {
 enum Detected {
     /// No tables: a new file.
     Empty,
-    /// Guarded 0.5 file. `missing_tables` if some table must be created.
+    /// A current file. `missing_tables` if some table must be created.
     Current {
         meta: MetaRecord,
         missing_tables: bool,
     },
-    /// Unguarded rouchdb file: legacy (`schema` 0) or pre-release.
-    Unguarded { schema: u32 },
 }
 
 fn newer_error(path: &Path, schema: u32) -> RouchError {
@@ -566,86 +618,153 @@ fn newer_error(path: &Path, schema: u32) -> RouchError {
     ))
 }
 
+fn unknown_format(path: &Path, e: impl fmt::Display) -> RouchError {
+    RouchError::DatabaseError(format!(
+        "{}: written in an on-disk format this version of rouchdb does not know \
+         ({}); open it with a newer rouchdb (the file was not modified)",
+        path.display(),
+        e
+    ))
+}
+
+fn not_rouchdb(path: &Path, tables: &[String]) -> RouchError {
+    RouchError::DatabaseError(format!(
+        "{}: not a rouchdb database (tables: {}); the file was not modified",
+        path.display(),
+        tables.join(", ")
+    ))
+}
+
+/// Decode the metadata record of a file and check its schema.
+fn check_meta(path: &Path, bytes: Option<&[u8]>) -> Result<MetaRecord> {
+    let bytes = bytes.ok_or_else(|| {
+        RouchError::DatabaseError(format!(
+            "{}: not a rouchdb database (its metadata table has no metadata record); the \
+             file was not modified",
+            path.display()
+        ))
+    })?;
+    let meta: MetaRecord = serde_json::from_slice(bytes).map_err(|e| {
+        RouchError::DatabaseError(format!(
+            "{}: the metadata record cannot be decoded ({}); the file was not modified",
+            path.display(),
+            e
+        ))
+    })?;
+    if meta.schema > SCHEMA_VERSION {
+        return Err(newer_error(path, meta.schema));
+    }
+    Ok(meta)
+}
+
+fn unreadable_meta(path: &Path, e: impl fmt::Display) -> RouchError {
+    RouchError::DatabaseError(format!(
+        "{}: the rouchdb metadata is missing or unreadable ({}); the file was not modified",
+        path.display(),
+        e
+    ))
+}
+
 fn detect(db: &Database, path: &Path) -> Result<Detected> {
     let txn = db_err!(db.begin_read())?;
-    let names: Vec<String> = db_err!(txn.list_tables())?
+    let mut names: Vec<String> = db_err!(txn.list_tables())?
         .map(|t| t.name().to_string())
         .collect();
-    let multimaps: Vec<String> = db_err!(txn.list_multimap_tables())?
-        .map(|t| t.name().to_string())
-        .collect();
-    if names.is_empty() && multimaps.is_empty() {
+    names.extend(db_err!(txn.list_multimap_tables())?.map(|t| t.name().to_string()));
+    if names.is_empty() {
         return Ok(Detected::Empty);
     }
-
     match txn.open_table(GUARD_TABLE) {
         Ok(_) => {
-            let meta = match txn.open_table(META_TABLE) {
-                Ok(table) => read_meta(&table)?,
-                Err(e) => {
-                    return Err(RouchError::DatabaseError(format!(
-                        "{}: the rouchdb metadata is missing or unreadable ({}); the file \
-                         was not modified",
-                        path.display(),
-                        e
-                    )));
-                }
-            };
-            if meta.schema > SCHEMA_VERSION {
-                return Err(newer_error(path, meta.schema));
-            }
+            let table = txn
+                .open_table(META_TABLE)
+                .map_err(|e| unreadable_meta(path, e))?;
+            let record = db_err!(table.get(META_KEY))?;
+            let meta = check_meta(path, record.as_ref().map(|g| g.value()))?;
             let missing_tables = CURRENT_TABLES.iter().any(|t| !names.iter().any(|n| n == t));
             Ok(Detected::Current {
                 meta,
                 missing_tables,
             })
         }
-        Err(TableError::TableTypeMismatch { .. }) => match txn.open_table(LEGACY_META_TABLE) {
-            Ok(table) => {
-                let bytes = db_err!(table.get(META_KEY))?
-                    .map(|g| g.value().to_vec())
-                    .ok_or_else(|| {
-                        RouchError::DatabaseError(format!(
-                            "{}: not a rouchdb database (its metadata table has no \
-                             metadata record); the file was not modified",
-                            path.display()
-                        ))
-                    })?;
-                let meta: MetaRecord = serde_json::from_slice(&bytes).map_err(|e| {
-                    RouchError::DatabaseError(format!(
-                        "{}: the metadata record cannot be decoded ({}); the file was not \
-                         modified",
-                        path.display(),
-                        e
-                    ))
-                })?;
-                if meta.schema > SCHEMA_VERSION {
-                    return Err(newer_error(path, meta.schema));
-                }
-                Ok(Detected::Unguarded {
-                    schema: meta.schema,
-                })
-            }
-            // Neither ours nor legacy: a file written by a later format,
-            // whose guard type name says which version it needs.
-            Err(e) => Err(RouchError::DatabaseError(format!(
-                "{}: written in an on-disk format this version of rouchdb does not know \
-                 ({}); open it with a newer rouchdb (the file was not modified)",
-                path.display(),
-                e
-            ))),
-        },
-        Err(TableError::TableDoesNotExist(_)) => {
-            let mut all = names;
-            all.extend(multimaps);
-            Err(RouchError::DatabaseError(format!(
-                "{}: not a rouchdb database (tables: {}); the file was not modified",
-                path.display(),
-                all.join(", ")
-            )))
-        }
+        // A file written by a later format, whose guard type name says which
+        // version it needs.
+        Err(e @ TableError::TableTypeMismatch { .. }) => Err(unknown_format(path, e)),
+        Err(TableError::TableDoesNotExist(_)) => Err(not_rouchdb(path, &names)),
         Err(e) => Err(RouchError::DatabaseError(e.to_string())),
     }
+}
+
+/// The format of a file written with redb 2, its metadata record, and the
+/// tables to copy: every one but the guard.
+fn detect_old(
+    db: &redb2::Database,
+    path: &Path,
+) -> Result<(StoredFormat, MetaRecord, Vec<&'static str>)> {
+    use redb2::{MultimapTableHandle as _, TableHandle as _};
+    const GUARD: redb2::TableDefinition<&str, FormatGuard> =
+        redb2::TableDefinition::new("metadata");
+
+    let txn = db_err!(db.begin_read())?;
+    let mut names: Vec<String> = db_err!(txn.list_tables())?
+        .map(|t| t.name().to_string())
+        .collect();
+    let multimaps: Vec<String> = db_err!(txn.list_multimap_tables())?
+        .map(|t| t.name().to_string())
+        .collect();
+    if names.is_empty() && multimaps.is_empty() {
+        return Err(RouchError::DatabaseError(format!(
+            "{}: the file holds no database",
+            path.display()
+        )));
+    }
+
+    let guarded = match txn.open_table(GUARD) {
+        Ok(_) => true,
+        Err(redb2::TableError::TableTypeMismatch { .. }) => false,
+        Err(redb2::TableError::TableDoesNotExist(_)) => {
+            names.extend(multimaps);
+            return Err(not_rouchdb(path, &names));
+        }
+        Err(e) => return Err(RouchError::DatabaseError(e.to_string())),
+    };
+    let meta_table = if guarded { "rouchdb_meta" } else { "metadata" };
+    let table = txn
+        .open_table(redb2::TableDefinition::<&str, &[u8]>::new(meta_table))
+        .map_err(|e| {
+            if guarded {
+                unreadable_meta(path, e)
+            } else {
+                unknown_format(path, e)
+            }
+        })?;
+    let record = db_err!(redb2::ReadableTable::get(&table, META_KEY))?;
+    let meta = check_meta(path, record.as_ref().map(|g| g.value()))?;
+
+    let from = match meta.schema {
+        _ if guarded => StoredFormat::V05,
+        0 => StoredFormat::Legacy,
+        schema => StoredFormat::PreRelease { schema },
+    };
+    let mut tables = Vec::new();
+    for name in names.iter().chain(&multimaps) {
+        if guarded && name == "metadata" {
+            continue;
+        }
+        match CURRENT_TABLES.iter().find(|known| *known == name) {
+            Some(known) if !multimaps.contains(name) => tables.push(*known),
+            _ => {
+                return Err(RouchError::DatabaseError(format!(
+                    "cannot upgrade {}: it holds a table rouchdb did not create ({:?}). \
+                     Nothing was changed. Remove that table with the program that created \
+                     it, then retry",
+                    path.display(),
+                    name
+                )));
+            }
+        }
+    }
+    Ok((from, meta, tables))
 }
 
 // ---------------------------------------------------------------------------
@@ -661,13 +780,10 @@ fn create_current_tables(txn: &WriteTransaction) -> Result<()> {
     Ok(())
 }
 
-/// Open a database for the upgrade (or the backup) with a small cache: see
-/// [`UPGRADE_CACHE_BYTES`].
-fn open_for_upgrade(path: &Path) -> Result<Database> {
-    durable_file::open(
-        redb::Builder::new().set_cache_size(UPGRADE_CACHE_BYTES),
-        path,
-    )
+fn create_missing_tables(db: &Database) -> Result<()> {
+    let txn = db_err!(db.begin_write())?;
+    create_current_tables(&txn)?;
+    db_err!(txn.commit())
 }
 
 /// Open (or create) the file at `path` as `open_with` does.
@@ -675,7 +791,27 @@ pub(crate) fn open_database(
     path: &Path,
     options: &OpenOptions,
 ) -> Result<(Database, Option<UpgradeReport>)> {
-    let db = durable_file::create(&redb::Builder::new(), path)?;
+    let mut report = None;
+    let db = match durable_file::create(&redb::Builder::new(), path)? {
+        Opened::Database(db) => db,
+        Opened::OldFileFormat => {
+            if options.upgrade == UpgradePolicy::Refuse {
+                return Err(RouchError::UpgradeRequired {
+                    path: path.to_path_buf(),
+                });
+            }
+            report = Some(upgrade_file(path, &options.upgrade, false)?);
+            match durable_file::open(&redb::Builder::new(), path)? {
+                Opened::Database(db) => db,
+                Opened::OldFileFormat => {
+                    return Err(RouchError::DatabaseError(format!(
+                        "{}: another program replaced the file after its upgrade",
+                        path.display()
+                    )));
+                }
+            }
+        }
+    };
     match detect(&db, path)? {
         Detected::Empty => {
             // The tables, the metadata and the guard are created together:
@@ -692,38 +828,15 @@ pub(crate) fn open_database(
             let _ = fault::hit("create:sync_dir")
                 .map_err(|e| std::io::Error::other(e.to_string()))
                 .and_then(|()| sync_parent_dir(path));
-            Ok((db, None))
         }
+        // Opening a current file writes nothing unless a table is missing.
         Detected::Current { missing_tables, .. } => {
-            // Opening a current file writes nothing unless a table is
-            // missing.
             if missing_tables {
-                let txn = db_err!(db.begin_write())?;
-                create_current_tables(&txn)?;
-                db_err!(txn.commit())?;
+                create_missing_tables(&db)?;
             }
-            Ok((db, None))
-        }
-        Detected::Unguarded { schema } => {
-            let policy = match (&options.upgrade, schema) {
-                (UpgradePolicy::Refuse, 0) => {
-                    return Err(RouchError::UpgradeRequired {
-                        path: path.to_path_buf(),
-                    });
-                }
-                // Development builds of 0.5 already made these files
-                // unreadable by 0.4: finish their upgrade, keeping a backup.
-                (UpgradePolicy::Refuse, _) => UpgradePolicy::WithBackup(None),
-                (policy, _) => policy.clone(),
-            };
-            // Upgrade through a handle with a small cache (see
-            // UPGRADE_CACHE_BYTES), then reopen with the default one.
-            drop(db);
-            let report = upgrade_file(path, &policy, false)?;
-            let (db, _) = open_database(path, &OpenOptions::new())?;
-            Ok((db, Some(report)))
         }
     }
+    Ok((db, report))
 }
 
 /// [`RedbAdapter::upgrade`](crate::RedbAdapter::upgrade) and
@@ -747,7 +860,13 @@ pub(crate) fn upgrade_file(
             path.display()
         )));
     }
-    let db = open_for_upgrade(path)?;
+    let db = match durable_file::open(
+        redb::Builder::new().set_cache_size(UPGRADE_CACHE_BYTES),
+        path,
+    )? {
+        Opened::Database(db) => db,
+        Opened::OldFileFormat => return run_upgrade(path, policy, dry_run),
+    };
     match detect(&db, path)? {
         Detected::Empty => Err(RouchError::DatabaseError(format!(
             "{}: the file holds no database",
@@ -758,725 +877,269 @@ pub(crate) fn upgrade_file(
             missing_tables,
         } => {
             if missing_tables && !dry_run {
-                let txn = db_err!(db.begin_write())?;
-                create_current_tables(&txn)?;
-                db_err!(txn.commit())?;
+                create_missing_tables(&db)?;
             }
             let mut report = UpgradeReport::new(path, StoredFormat::Current);
             report.doc_count = meta.doc_count;
             report.doc_del_count = meta.doc_del_count;
             Ok(report)
         }
-        Detected::Unguarded { schema } => run_upgrade(&db, path, schema, policy, dry_run),
     }
 }
 
-/// Default backup location: `<file>.rouchdb-0.4.bak` (or
-/// `<file>.rouchdb-0.5-pre.bak` for a development-build file, which 0.4
-/// cannot open).
-pub(crate) fn default_backup_path(path: &Path, schema: u32) -> PathBuf {
+/// Default backup location: `<file>.rouchdb-0.5.bak`, or
+/// `<file>.rouchdb-0.4.bak`, or `<file>.rouchdb-0.5-pre.bak` for a
+/// development-build file.
+pub(crate) fn default_backup_path(path: &Path, from: StoredFormat) -> PathBuf {
+    with_suffix(
+        path,
+        match from {
+            StoredFormat::Legacy => ".rouchdb-0.4.bak",
+            StoredFormat::PreRelease { .. } => ".rouchdb-0.5-pre.bak",
+            StoredFormat::V05 | StoredFormat::Current => ".rouchdb-0.5.bak",
+        },
+    )
+}
+
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
-    name.push(if schema == 0 {
-        ".rouchdb-0.4.bak"
-    } else {
-        ".rouchdb-0.5-pre.bak"
-    });
+    name.push(suffix);
     PathBuf::from(name)
 }
 
-fn run_upgrade(
-    db: &Database,
-    path: &Path,
-    schema: u32,
-    policy: &UpgradePolicy,
-    dry_run: bool,
-) -> Result<UpgradeReport> {
-    let from = if schema == 0 {
-        StoredFormat::Legacy
-    } else {
-        StoredFormat::PreRelease { schema }
-    };
+fn run_upgrade(path: &Path, policy: &UpgradePolicy, dry_run: bool) -> Result<UpgradeReport> {
+    let old = OldFile::open(path, UPGRADE_CACHE_BYTES)?;
 
     // Read only: a refusal happens here, before any backup, and a dry run
     // ends here without writing anything.
-    let plan = analyze(db, path, schema, from)?;
+    let (from, meta, tables) = detect_old(&old.db, path)?;
+    let (mut report, plan) = if from == StoredFormat::V05 {
+        let mut report = UpgradeReport::new(path, from);
+        report.doc_count = meta.doc_count;
+        report.doc_del_count = meta.doc_del_count;
+        (report, None)
+    } else {
+        let mut report = UpgradeReport::new(path, from);
+        let plan = analyze(&old.db, path, meta.schema, from, &mut report)?;
+        (report, Some(plan))
+    };
     if dry_run {
-        return Ok(plan.report);
+        return Ok(report);
     }
 
-    let mut warnings = Vec::new();
-    let backup = match policy {
-        UpgradePolicy::WithBackup(dest) => {
-            let dest = dest
-                .clone()
-                .unwrap_or_else(|| default_backup_path(path, schema));
-            warnings.extend(backup_logical(db, &dest)?);
-            Some(dest)
-        }
-        _ => None,
-    };
-
-    let prepared = (|| -> Result<WriteTransaction> {
-        let mut txn = db_err!(db.begin_write())?;
-        // The primary commit slot must be valid even if the machine crashes
-        // while this (large) commit is written.
-        txn.set_two_phase_commit(true);
-        apply(&txn, &plan)?;
-        fault::hit("upgrade:before_commit")?;
-        Ok(txn)
-    })();
-
-    let txn = match prepared {
-        Ok(txn) => txn,
+    if let UpgradePolicy::WithBackup(dest) = policy {
+        let dest = dest
+            .clone()
+            .unwrap_or_else(|| default_backup_path(path, from));
+        report.warnings.extend(back_up(&old, path, &dest)?);
+        report.backup = Some(dest);
+    }
+    match convert(old, path, &tables, plan.as_ref()) {
+        Ok(warning) => report.warnings.extend(warning),
         Err(e) => {
-            // Nothing was committed: the file is exactly as it was, so the
-            // backup is redundant (and would block a retry).
-            if let Some(dest) = &backup {
+            // The file is exactly as it was, so the backup is redundant (and
+            // would block a retry).
+            if let Some(dest) = &report.backup {
                 let _ = fs::remove_file(dest);
             }
-            return Err(e);
+            return Err(RouchError::DatabaseError(format!(
+                "upgrading {} failed: {} (the file was not changed)",
+                path.display(),
+                e
+            )));
         }
-    };
-    txn.commit().map_err(|e| {
-        RouchError::DatabaseError(format!(
-            "committing the upgrade of {} failed: {}{}",
-            path.display(),
-            e,
-            match &backup {
-                Some(dest) => format!(
-                    ". The backup {} was kept: it is complete (it was verified before it got \
-                     that name). If rouchdb still reports that the file must be upgraded, the \
-                     file was not changed; move the backup elsewhere (or choose another \
-                     backup path) before retrying",
-                    dest.display()
-                ),
-                None => String::new(),
-            }
-        ))
-    })?;
-    let mut report = plan.report;
+    }
     report.upgraded = true;
-    report.backup = backup;
-    report.warnings.extend(warnings);
     Ok(report)
 }
 
 // ---------------------------------------------------------------------------
-// Analysis (read only): the report and the plan of the writes
+// Conversion
 // ---------------------------------------------------------------------------
 
-/// Everything the upgrade writes, worked out by [`analyze`].
-struct Plan {
-    report: UpgradeReport,
-    /// The new metadata record (counts, schema).
-    meta: MetaRecord,
-    /// The other entries of the old metadata table (the security document
-    /// of development builds).
-    meta_entries: Vec<(String, Vec<u8>)>,
-    /// Legacy attachment keys (`doc_id\0name`) and the digest of their bytes.
-    rekey: Vec<(String, String)>,
-    locals: Vec<LocalMove>,
-    /// Documents whose revision tree changes (upper-case ids), re-encoded.
-    doc_rewrites: Vec<(String, Vec<u8>)>,
-    bodies: Vec<BodyMove>,
+/// Write the current form of `old`, the file at `path`, to a new file next
+/// to it, and put it in its place. The old file is only read, and the new one
+/// is complete and durable before it gets the name: a crash at any point
+/// leaves one or the other. Returns a warning if the directory could not be
+/// synced after the rename.
+fn convert(
+    old: OldFile,
+    path: &Path,
+    tables: &[&'static str],
+    plan: Option<&Plan>,
+) -> Result<Option<String>> {
+    // If `path` is a symbolic link, replace the file it points to.
+    let path = &fs::canonicalize(path)?;
+    let new = &with_suffix(path, NEW_FILE_SUFFIX);
+    let result = write_new_file(&old, path, new, tables, plan).and_then(|()| {
+        fault::hit("upgrade:before_rename")?;
+        // Keep the old file locked until it has lost its name, so that no
+        // other process opens it meanwhile.
+        let renamed = fs::rename(new, path);
+        drop(old);
+        // Some file systems of Windows do not replace an open file.
+        #[cfg(windows)]
+        let renamed = renamed.or_else(|_| fs::rename(new, path));
+        Ok(renamed?)
+    });
+    if let Err(e) = result {
+        let _ = fs::remove_file(new);
+        return Err(e);
+    }
+    let synced = fault::hit("upgrade:sync_dir")
+        .map_err(|e| std::io::Error::other(e.to_string()))
+        .and_then(|()| sync_parent_dir(path));
+    Ok(synced.err().map(|e| {
+        format!(
+            "the file was upgraded, but its directory could not be synced after the rename \
+             ({e}): if the machine crashes soon, the old file may reappear in its place"
+        )
+    }))
 }
 
-/// A `_local/` document stored as an ordinary document.
-struct LocalMove {
-    id: String,
-    /// Its entry in the local store, unless it was deleted.
-    local: Option<(String, Vec<u8>)>,
-    body_keys: Vec<String>,
-    /// Its change entry, if it still owns that sequence.
-    change_seq: Option<u64>,
+fn write_new_file(
+    old: &OldFile,
+    path: &Path,
+    new: &Path,
+    tables: &[&'static str],
+    plan: Option<&Plan>,
+) -> Result<()> {
+    // Left by an upgrade that was interrupted. No other one is running: it
+    // would have the old file locked.
+    match fs::remove_file(new) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+        _ => {}
+    }
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(new)?;
+    // Before it holds any data: the old file may be private.
+    copy_ownership(path, &file)?;
+    drop(file);
+
+    let source = db_err!(old.db.begin_read())?;
+    let db = open_new(new)?;
+    let txn = db_err!(db.begin_write())?;
+    for name in tables {
+        copy_table(&source, &txn, name)?;
+    }
+    db_err!(txn.commit())?;
+    drop(db);
+
+    fault::hit("upgrade:verify")?;
+    let db = open_new(new)?;
+    let copy = db_err!(db.begin_read())?;
+    for name in tables {
+        verify_table(&source, &copy, name)?;
+    }
+    drop(copy);
+
+    let txn = db_err!(db.begin_write())?;
+    match plan {
+        Some(plan) => apply(&txn, plan)?,
+        None => create_current_tables(&txn)?,
+    }
+    fault::hit("upgrade:before_commit")?;
+    db_err!(txn.commit())?;
+    drop(db);
+
+    // redb's commits are durable; this covers what it writes on closing, and
+    // the owner and permissions.
+    durable_file::sync_all(new)?;
+    Ok(())
 }
 
-/// Stored bodies whose key holds an upper-case revision id: the bytes of
-/// `keep` are stored under `to` (the lower-case key) and every key in
-/// `remove` is deleted.
-struct BodyMove {
-    keep: String,
-    to: String,
-    remove: Vec<String>,
-}
-
-/// Open a table of an older file for reading; a table the file lacks reads
-/// as empty (`None`). The upgrade creates it.
-fn open_old<K: redb::Key + 'static, V: redb::Value + 'static>(
-    txn: &ReadTransaction,
-    def: TableDefinition<K, V>,
-) -> Result<Option<ReadOnlyTable<K, V>>> {
-    match txn.open_table(def) {
-        Ok(table) => Ok(Some(table)),
-        Err(TableError::TableDoesNotExist(_)) => Ok(None),
-        Err(e) => Err(RouchError::DatabaseError(e.to_string())),
+fn open_new(path: &Path) -> Result<Database> {
+    match durable_file::create(
+        redb::Builder::new().set_cache_size(UPGRADE_CACHE_BYTES),
+        path,
+    )? {
+        Opened::Database(db) => Ok(db),
+        Opened::OldFileFormat => Err(RouchError::DatabaseError(format!(
+            "{}: another program changed the file",
+            path.display()
+        ))),
     }
 }
 
-/// An error for a record the upgrade cannot decode. The upgrade stops
-/// rather than skip data; nothing is changed.
-fn corrupt(path: &Path, what: String, e: impl fmt::Display) -> RouchError {
-    RouchError::DatabaseError(format!(
-        "cannot upgrade {}: {} cannot be decoded ({}). Nothing was changed. Repair or \
-         remove that record with the rouchdb version that wrote the file, then retry",
-        path.display(),
-        what,
-        e
-    ))
-}
-
-/// The version to use to fix a file the upgrade refuses.
-fn writer(from: StoredFormat) -> &'static str {
-    match from {
-        StoredFormat::Legacy => "rouchdb 0.4",
-        _ => "the rouchdb development build that wrote the file",
-    }
-}
-
-/// `rev` (`pos-hash`) with a 32-digit hexadecimal hash in lower case.
-fn normalize_rev_str(rev: &str) -> Cow<'_, str> {
-    match rev.split_once('-') {
-        Some((pos, hash)) => match normalize_rev_hash(hash) {
-            Cow::Owned(lower) => Cow::Owned(format!("{pos}-{lower}")),
-            Cow::Borrowed(_) => Cow::Borrowed(rev),
-        },
-        None => Cow::Borrowed(rev),
-    }
-}
-
-/// Work out the upgrade from a read transaction: nothing is written.
-fn analyze(db: &Database, path: &Path, schema: u32, from: StoredFormat) -> Result<Plan> {
-    let txn = db_err!(db.begin_read())?;
-    let mut report = UpgradeReport::new(path, from);
-
-    // Every entry of the old metadata table: the metadata record, and the
-    // security document of development builds.
-    let mut meta_entries = Vec::new();
-    let mut meta_bytes = None;
+/// Give `file` the permissions of the file at `path` and, if possible, its
+/// owner and group: only root can give a file away.
+fn copy_ownership(path: &Path, file: &fs::File) -> std::io::Result<()> {
+    let metadata = fs::metadata(path)?;
+    #[cfg(unix)]
     {
-        let table = db_err!(txn.open_table(LEGACY_META_TABLE))?;
-        for entry in db_err!(table.iter())? {
-            let (key, value) = db_err!(entry)?;
-            if key.value() == META_KEY {
-                meta_bytes = Some(value.value().to_vec());
-            } else {
-                meta_entries.push((key.value().to_string(), value.value().to_vec()));
-            }
-        }
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, fchown};
+        let (uid, gid) = (metadata.uid(), metadata.gid());
+        let grouped = fchown(file, Some(uid), Some(gid)).is_ok()
+            || fchown(file, None, Some(gid)).is_ok()
+            || file.metadata()?.gid() == gid;
+        // What the old group could do is not for another group.
+        let mask = if grouped { 0o7777 } else { 0o7707 };
+        file.set_permissions(fs::Permissions::from_mode(metadata.mode() & mask))
     }
-    let meta_bytes =
-        meta_bytes.ok_or_else(|| RouchError::DatabaseError("missing metadata".into()))?;
-    let mut meta: MetaRecord = serde_json::from_slice(&meta_bytes)
-        .map_err(|e| corrupt(path, "the metadata record".into(), e))?;
+    #[cfg(not(unix))]
+    file.set_permissions(metadata.permissions())
+}
 
-    let docs = open_old(&txn, DOC_TABLE)?;
-    let revs = open_old(&txn, REV_DATA_TABLE)?;
-    let changes = open_old(&txn, CHANGES_TABLE)?;
-    let locals_table = open_old(&txn, LOCAL_TABLE)?;
-    let atts = open_old(&txn, ATTACHMENT_TABLE)?;
-
-    // Schema 0 -> 1: attachment bytes were stored under `doc_id\0name` (so a
-    // later write of the same name overwrote the bytes older revisions point
-    // at). Each entry is re-keyed by its digest, which is what revision
-    // metadata references. The bytes are read one entry at a time.
-    let mut rekey = Vec::new();
-    let mut new_digests = HashSet::new();
-    if schema < 1
-        && let Some(atts) = &atts
-    {
-        for entry in db_err!(atts.iter())? {
-            let (key, value) = db_err!(entry)?;
-            if key.value().contains('\0') {
-                let digest = attachment_digest(value.value());
-                new_digests.insert(digest.clone());
-                rekey.push((key.value().to_string(), digest));
-            }
+/// Run `$body` with the types of the keys of table `$name` in redb 2 and in
+/// redb 4. The values of every table but the guard are bytes.
+macro_rules! with_table {
+    ($name:expr, |$old:ident, $new:ident, $key:ident| $body:block) => {
+        if $name == "changes" {
+            type $key = u64;
+            let $old = redb2::TableDefinition::<u64, &[u8]>::new($name);
+            let $new = TableDefinition::<u64, &[u8]>::new($name);
+            $body
+        } else {
+            type $key = &'static str;
+            let $old = redb2::TableDefinition::<&str, &[u8]>::new($name);
+            let $new = TableDefinition::<&str, &[u8]>::new($name);
+            $body
         }
-    }
-    report.attachments_rekeyed = rekey.len() as u64;
-    let has_bytes = |digest: &str| -> Result<bool> {
-        Ok(new_digests.contains(digest)
-            || match &atts {
-                Some(atts) => db_err!(atts.get(digest))?.is_some(),
-                None => false,
-            })
     };
+}
 
-    let (locals, moved_bodies) = plan_local_moves(
-        path,
-        from,
-        docs.as_ref(),
-        revs.as_ref(),
-        changes.as_ref(),
-        locals_table.as_ref(),
-        &mut report,
-    )?;
-
-    let (bodies, mut duplicates) = plan_body_moves(
-        path,
-        docs.as_ref(),
-        revs.as_ref(),
-        &moved_bodies,
-        &mut report,
-    )?;
-    // Where each post-upgrade body key reads its bytes from.
-    let body_source: HashMap<&str, &str> = bodies
-        .iter()
-        .map(|m| (m.to.as_str(), m.keep.as_str()))
-        .collect();
-
-    // Every document: its revision tree after the upgrade, then the counts
-    // and the facts about attachments and old revisions.
-    meta.doc_count = 0;
-    meta.doc_del_count = 0;
-    let mut doc_rewrites = Vec::new();
-    let mut leaf_digests: HashSet<String> = HashSet::new();
-    let mut old_only_candidates: Vec<(String, HashSet<String>)> = Vec::new();
-    if let Some(docs) = &docs {
-        for entry in db_err!(docs.iter())? {
+fn copy_table(source: &redb2::ReadTransaction, dest: &WriteTransaction, name: &str) -> Result<()> {
+    with_table!(name, |old, new, K| {
+        let from = db_err!(source.open_table(old))?;
+        let mut to = db_err!(dest.open_table(new))?;
+        for entry in db_err!(redb2::ReadableTable::iter(&from))? {
             let (key, value) = db_err!(entry)?;
-            let id = key.value();
-            if id.starts_with("_local/") {
-                continue; // moved above
-            }
-            let (tree, seq) = decode_doc_record(value.value())
-                .map_err(|e| corrupt(path, format!("the record of document {:?}", id), e))?;
-            let tree = match normalize_doc_tree(&tree, id, &mut duplicates, &mut report) {
-                Some(normalized) => {
-                    doc_rewrites.push((id.to_string(), encode_doc_record(&normalized, seq)?));
-                    normalized
-                }
-                None => tree,
-            };
-            meta.adjust_counts(None, Some(is_deleted(&tree)));
-
-            let leaves: HashSet<String> = collect_leaves(&tree)
-                .iter()
-                .map(|l| l.rev_string())
-                .collect();
-            let mut old_digests = HashSet::new();
-            let mut missing = false;
-            let mut seen = HashSet::new();
-            let body_keys = match &revs {
-                Some(revs) => rev_data_keys(revs, id)?,
-                None => Vec::new(),
-            };
-            for body_key in body_keys {
-                let rev = normalize_rev_str(&body_key[id.len() + 1..]).into_owned();
-                if !seen.insert(rev.clone()) {
-                    continue; // another spelling of a revision already read
-                }
-                let target = rev_data_key(id, &rev);
-                let source = body_source
-                    .get(target.as_str())
-                    .copied()
-                    .unwrap_or(body_key.as_str());
-                let guard = match &revs {
-                    Some(revs) => db_err!(revs.get(source))?,
-                    None => None,
-                }
-                .ok_or_else(|| RouchError::DatabaseError("body vanished".into()))?;
-                let record: RevAttachmentsRecord =
-                    serde_json::from_slice(guard.value()).map_err(|e| {
-                        corrupt(path, format!("the body of {:?} revision {}", id, rev), e)
-                    })?;
-                let is_leaf = leaves.contains(&rev);
-                if !is_leaf {
-                    report.old_revision_bodies += 1;
-                }
-                for att in record.attachments.into_values() {
-                    if !has_bytes(&att.digest)? {
-                        report.missing_attachment_refs += 1;
-                        missing = true;
-                    } else if is_leaf {
-                        leaf_digests.insert(att.digest);
-                    } else {
-                        old_digests.insert(att.digest);
-                    }
-                }
-            }
-            if missing {
-                report.docs_with_missing_attachments_count += 1;
-                push_sample(&mut report.docs_with_missing_attachments, id);
-            }
-            if !old_digests.is_empty() {
-                old_only_candidates.push((id.to_string(), old_digests));
-            }
+            let key: <K as redb::Value>::SelfType<'_> = key.value();
+            db_err!(to.insert(key, value.value()))?;
         }
-    }
-
-    // Compaction keeps the bytes any leaf of any document references.
-    for (id, digests) in old_only_candidates {
-        if digests.iter().any(|d| !leaf_digests.contains(d)) {
-            report.docs_with_old_only_attachments_count += 1;
-            push_sample(&mut report.docs_with_old_only_attachments, &id);
-        }
-    }
-    report.case_duplicate_revs_merged = duplicates.len() as u64;
-    report.doc_count = meta.doc_count;
-    report.doc_del_count = meta.doc_del_count;
-    meta.schema = SCHEMA_VERSION;
-
-    Ok(Plan {
-        report,
-        meta,
-        meta_entries,
-        rekey,
-        locals,
-        doc_rewrites,
-        bodies,
+        Ok(())
     })
 }
 
-type StrTable = ReadOnlyTable<&'static str, &'static [u8]>;
-
-/// rouchdb <= 0.4 stored `_local/` documents written through `bulk_docs`
-/// (`put("_local/x")`) as ordinary documents; 0.5 keeps them in the local
-/// store, where it looks them up. Each one moves there with its current
-/// body; its revision tree, bodies and change entry are removed. Returns
-/// the moves and the body keys they remove.
-fn plan_local_moves(
-    path: &Path,
-    from: StoredFormat,
-    docs: Option<&StrTable>,
-    revs: Option<&StrTable>,
-    changes: Option<&ReadOnlyTable<u64, &'static [u8]>>,
-    locals: Option<&StrTable>,
-    report: &mut UpgradeReport,
-) -> Result<(Vec<LocalMove>, HashSet<String>)> {
-    let mut moves = Vec::new();
-    let mut moved_bodies = HashSet::new();
-    let Some(docs) = docs else {
-        return Ok((moves, moved_bodies));
+/// Compare two tables entry by entry.
+fn verify_table(source: &redb2::ReadTransaction, copy: &ReadTransaction, name: &str) -> Result<()> {
+    let mismatch = || {
+        RouchError::DatabaseError(format!(
+            "verification failed: table {name} differs from the original"
+        ))
     };
-    // '0' follows '/': the range holds exactly the ids starting "_local/".
-    for entry in db_err!(docs.range("_local/".."_local0"))? {
-        let (key, value) = db_err!(entry)?;
-        let id = key.value().to_string();
-        let local_id = &id["_local/".len()..];
-        let (tree, seq) = decode_doc_record(value.value())
-            .map_err(|e| corrupt(path, format!("the record of document {:?}", id), e))?;
-        let body_keys = match revs {
-            Some(revs) => rev_data_keys(revs, &id)?,
-            None => Vec::new(),
-        };
-
-        let local = match winning_rev(&tree) {
-            Some(winner) if !is_deleted(&tree) => {
-                if local_id.is_empty() {
-                    return Err(RouchError::DatabaseError(format!(
-                        "cannot upgrade {}: it holds a document with the id \"_local/\", a \
-                         local document with an empty name, which rouchdb 0.5 cannot read or \
-                         write. Nothing was changed. Copy its contents if you need them, delete \
-                         it with {}, then retry",
-                        path.display(),
-                        writer(from)
-                    )));
+    with_table!(name, |old, new, K| {
+        let a = db_err!(source.open_table(old))?;
+        let b = db_err!(copy.open_table(new))?;
+        let mut left = db_err!(redb2::ReadableTable::iter(&a))?;
+        let mut right = db_err!(b.iter())?;
+        loop {
+            match (left.next(), right.next()) {
+                (None, None) => return Ok(()),
+                (Some(x), Some(y)) => {
+                    let (xk, xv) = db_err!(x)?;
+                    let (yk, yv) = db_err!(y)?;
+                    let key: <K as redb::Value>::SelfType<'_> = xk.value();
+                    if key != yk.value() || xv.value() != yv.value() {
+                        return Err(mismatch());
+                    }
                 }
-                if let Some(locals) = locals
-                    && db_err!(locals.get(local_id))?.is_some()
-                {
-                    return Err(RouchError::DatabaseError(format!(
-                        "cannot upgrade {}: the document {:?} and the local document {:?} \
-                         (written with put_local) are distinct in {} but the same document in \
-                         0.5. Nothing was changed. Remove one of them with {}, then retry",
-                        path.display(),
-                        id,
-                        local_id,
-                        match from {
-                            StoredFormat::Legacy => "rouchdb 0.4",
-                            _ => "the development build that wrote the file",
-                        },
-                        writer(from)
-                    )));
-                }
-                let key = rev_data_key(&id, &winner.to_string());
-                let stored: Option<RevDataRecord> = match revs {
-                    Some(revs) => match db_err!(revs.get(key.as_str()))? {
-                        Some(guard) => Some(decode_body(guard.value()).map_err(|e| {
-                            corrupt(path, format!("the body of {:?} revision {}", id, winner), e)
-                        })?),
-                        None => None,
-                    },
-                    None => None,
-                };
-                // rouchdb 0.4 returned an empty body when none was stored.
-                let (data, attachments) = match stored {
-                    Some(rd) => (rd.data, rd.attachments.len() as u64),
-                    None => (serde_json::Value::Object(Default::default()), 0),
-                };
-                let mut body = match data {
-                    serde_json::Value::Object(map) => map,
-                    _ => serde_json::Map::new(),
-                };
-                body.remove("_id");
-                body.insert(
-                    "_rev".into(),
-                    serde_json::Value::String(format!("0-{}", winner.pos)),
-                );
-                let bytes = serde_json::to_vec(&serde_json::Value::Object(body))?;
-                report.local_docs_moved += 1;
-                report.local_attachments_dropped += attachments;
-                report.local_conflicts_dropped += collect_conflicts(&tree).len() as u64;
-                Some((local_id.to_string(), bytes))
-            }
-            _ => {
-                report.local_tombstones_dropped += 1;
-                None
-            }
-        };
-
-        let owned_change = match changes {
-            Some(changes) => match db_err!(changes.get(seq))? {
-                Some(guard) => serde_json::from_slice::<ChangeRecord>(guard.value())
-                    .is_ok_and(|change| change.doc_id == id),
-                None => false,
-            },
-            None => false,
-        };
-        moved_bodies.extend(body_keys.iter().cloned());
-        moves.push(LocalMove {
-            id,
-            local,
-            body_keys,
-            change_seq: owned_change.then_some(seq),
-        });
-    }
-    Ok((moves, moved_bodies))
-}
-
-/// How rouchdb 0.4 ranked a spelling of a revision id in a document's tree:
-/// greater is preferred (see [`UpgradeReport::case_duplicate_bodies_discarded`]).
-/// `(is a leaf, is a live leaf, is in the tree, the id as stored)`.
-type Rank = (bool, bool, bool, String);
-
-/// `(is a leaf, is deleted)` of every node of `tree`, by revision id as
-/// stored.
-fn node_info(tree: &RevTree) -> HashMap<String, (bool, bool)> {
-    let mut info = HashMap::new();
-    traverse_rev_tree(tree, |pos, node, _| {
-        info.insert(
-            format!("{}-{}", pos, node.hash),
-            (node.children.is_empty(), node.opts.deleted),
-        );
-    });
-    info
-}
-
-fn rank(info: &HashMap<String, (bool, bool)>, rev: &str) -> Rank {
-    match info.get(rev) {
-        Some(&(leaf, deleted)) => (leaf, leaf && !deleted, true, rev.to_string()),
-        None => (false, false, false, rev.to_string()),
-    }
-}
-
-/// Stored bodies keyed by a revision id with upper-case digits get the
-/// lower-case key. When several spellings of one revision have a body, the
-/// best-ranked one is kept (see
-/// [`UpgradeReport::case_duplicate_bodies_discarded`]) and the others are
-/// dropped: reported if their body differs. Returns the moves, and the
-/// merged revisions (as lower-case body keys).
-fn plan_body_moves(
-    path: &Path,
-    docs: Option<&StrTable>,
-    revs: Option<&StrTable>,
-    moved_bodies: &HashSet<String>,
-    report: &mut UpgradeReport,
-) -> Result<(Vec<BodyMove>, HashSet<String>)> {
-    let mut moves = Vec::new();
-    let mut duplicates = HashSet::new();
-    let Some(revs) = revs else {
-        return Ok((moves, duplicates));
-    };
-    // Lower-case key -> the keys spelling it with upper case.
-    let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for entry in db_err!(revs.iter())? {
-        let (key, _) = db_err!(entry)?;
-        let key = key.value();
-        if moved_bodies.contains(key) {
-            continue;
-        }
-        // Revision strings hold no NUL: the last one ends the document id.
-        if let Some((doc_id, rev)) = key.rsplit_once('\0')
-            && let Cow::Owned(lower) = normalize_rev_str(rev)
-        {
-            groups
-                .entry(rev_data_key(doc_id, &lower))
-                .or_default()
-                .push(key.to_string());
-        }
-    }
-
-    for (to, mut spellings) in groups {
-        if db_err!(revs.get(to.as_str()))?.is_some() {
-            spellings.push(to.clone());
-        }
-        if spellings.len() == 1 {
-            let keep = spellings.pop().expect("one spelling");
-            moves.push(BodyMove {
-                keep: keep.clone(),
-                to,
-                remove: vec![keep],
-            });
-            continue;
-        }
-
-        // The same revision under several spellings.
-        duplicates.insert(to.clone());
-        let (doc_id, _) = to.rsplit_once('\0').expect("a body key");
-        let ranks = match docs {
-            Some(docs) => match load_doc_record(docs, doc_id)
-                .map_err(|e| corrupt(path, format!("the record of document {:?}", doc_id), e))?
-            {
-                Some((tree, _)) => node_info(&tree),
-                None => HashMap::new(),
-            },
-            None => HashMap::new(),
-        };
-        let rev_of = |key: &str| key[doc_id.len() + 1..].to_string();
-        let keep = spellings
-            .iter()
-            .max_by_key(|key| rank(&ranks, &rev_of(key)))
-            .expect("spellings")
-            .clone();
-        let kept_bytes = db_err!(revs.get(keep.as_str()))?
-            .map(|g| g.value().to_vec())
-            .unwrap_or_default();
-        for other in spellings.iter().filter(|k| **k != keep) {
-            let bytes = db_err!(revs.get(other.as_str()))?
-                .map(|g| g.value().to_vec())
-                .unwrap_or_default();
-            if !same_body(&bytes, &kept_bytes) {
-                report
-                    .case_duplicate_bodies_discarded
-                    .push(DiscardedRevision {
-                        doc_id: doc_id.to_string(),
-                        rev: rev_of(other),
-                        kept: rev_of(&keep),
-                    });
+                _ => return Err(mismatch()),
             }
         }
-        let remove = spellings.into_iter().filter(|k| *k != to).collect();
-        moves.push(BodyMove { keep, to, remove });
-    }
-    Ok((moves, duplicates))
-}
-
-/// Whether two stored bodies hold the same revision (same bytes, or the
-/// same JSON written differently).
-fn same_body(a: &[u8], b: &[u8]) -> bool {
-    if a == b {
-        return true;
-    }
-    match (
-        decode_body::<serde_json::Value>(a),
-        decode_body::<serde_json::Value>(b),
-    ) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
-    }
-}
-
-/// The revision tree of document `id` with lower-case revision ids, or
-/// `None` if it has no upper-case id. A revision present under several
-/// spellings becomes one node (its merged revisions are added to
-/// `duplicates`). Counts the normalized ids and a change of winner in
-/// `report`.
-fn normalize_doc_tree(
-    tree: &RevTree,
-    id: &str,
-    duplicates: &mut HashSet<String>,
-    report: &mut UpgradeReport,
-) -> Option<RevTree> {
-    let mut normalized = tree.clone();
-    let changed = normalize_tree(&mut normalized);
-    if changed == 0 {
-        return None;
-    }
-    report.revs_normalized += changed;
-
-    let mut spellings: HashMap<String, Vec<String>> = HashMap::new();
-    traverse_rev_tree(tree, |pos, node, _| {
-        spellings
-            .entry(format!("{}-{}", pos, normalize_rev_hash(&node.hash)))
-            .or_default()
-            .push(format!("{}-{}", pos, node.hash));
-    });
-    let merged: Vec<(String, Vec<String>)> =
-        spellings.into_iter().filter(|(_, s)| s.len() > 1).collect();
-    if !merged.is_empty() {
-        normalized = collapse(&normalized);
-        // A merged revision is deleted if the spelling 0.4 ranked first was.
-        let info = node_info(tree);
-        let mut deleted = HashMap::new();
-        for (rev, spelled) in &merged {
-            duplicates.insert(rev_data_key(id, rev));
-            let best = spelled
-                .iter()
-                .max_by_key(|s| rank(&info, s))
-                .expect("spellings");
-            deleted.insert(rev.clone(), info.get(best).is_some_and(|&(_, d)| d));
-        }
-        set_deleted(&mut normalized, &deleted);
-    }
-
-    let before = winning_rev(tree).map(|r| normalize_rev_str(&r.to_string()).into_owned());
-    let after = winning_rev(&normalized).map(|r| r.to_string());
-    if before != after {
-        report.docs_with_changed_winner_count += 1;
-        push_sample(&mut report.docs_with_changed_winner, id);
-    }
-    Some(normalized)
-}
-
-/// Lower-case the revision ids of `tree` (iteratively: histories can be
-/// long). Returns how many changed.
-fn normalize_tree(tree: &mut RevTree) -> u64 {
-    let mut changed = 0;
-    let mut stack: Vec<&mut RevNode> = tree.iter_mut().map(|p| &mut p.tree).collect();
-    while let Some(node) = stack.pop() {
-        if let Cow::Owned(lower) = normalize_rev_hash(&node.hash) {
-            node.hash = lower;
-            changed += 1;
-        }
-        stack.extend(node.children.iter_mut());
-    }
-    changed
-}
-
-/// Rebuild `tree`, in which some revisions appear more than once, by
-/// merging its root-to-leaf paths: each revision becomes one node, with
-/// the children of all its copies, available if any copy was.
-fn collapse(tree: &RevTree) -> RevTree {
-    let mut result: RevTree = Vec::new();
-    for (pos, nodes) in root_to_leaf(tree) {
-        let mut path: Option<RevNode> = None;
-        for (hash, opts, status) in nodes.into_iter().rev() {
-            path = Some(RevNode {
-                hash,
-                status,
-                opts,
-                children: path.into_iter().collect(),
-            });
-        }
-        if let Some(node) = path {
-            // A rev_limit of 0 stems nothing.
-            result = merge_tree(&result, &RevPath { pos, tree: node }, 0).0;
-        }
-    }
-    result
-}
-
-/// Set the deleted flag of the nodes named in `deleted` (`pos-hash`).
-fn set_deleted(tree: &mut RevTree, deleted: &HashMap<String, bool>) {
-    let mut stack: Vec<(&mut RevNode, u64)> =
-        tree.iter_mut().map(|p| (&mut p.tree, p.pos)).collect();
-    while let Some((node, pos)) = stack.pop() {
-        if let Some(&flag) = deleted.get(&format!("{}-{}", pos, node.hash)) {
-            node.opts.deleted = flag;
-        }
-        stack.extend(node.children.iter_mut().map(|c| (c, pos + 1)));
-    }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1547,26 +1210,12 @@ fn apply(txn: &WriteTransaction, plan: &Plan) -> Result<()> {
 // Backup
 // ---------------------------------------------------------------------------
 
-/// Tables a rouchdb file older than the current format can hold, with the
-/// key type of each (`true`: `u64` keys, else `&str`). All values are bytes.
-const BACKUP_TABLES: [(&str, bool); 6] = [
-    ("docs", false),
-    ("rev_data", false),
-    ("changes", true),
-    ("local_docs", false),
-    ("attachments", false),
-    ("metadata", false),
-];
-
-/// Write a verified logical copy of the (unguarded) database `db` to
-/// `dest`: every table is copied entry by entry from one read transaction
-/// (the file lock is held throughout, so nothing changes meanwhile) into
-/// `<dest>.partial`, committed, reopened and compared entry by entry with
-/// the source, synced, then renamed to `dest`. On any error the partial copy
-/// is removed; the source is only ever read. Returns a warning if the
-/// directory could not be synced after the rename (the backup is complete
-/// then, but a crash soon after could undo the rename).
-fn backup_logical(db: &Database, dest: &Path) -> Result<Option<String>> {
+/// Copy `old`, byte for byte, to `dest`: into `<dest>.partial`, which is
+/// compared with the original, synced and only then renamed. On any error the
+/// partial copy is removed. Returns a warning if the directory could not be
+/// synced after the rename (the backup is complete then, but a crash soon
+/// after could undo the rename).
+fn back_up(old: &OldFile, path: &Path, dest: &Path) -> Result<Option<String>> {
     if dest.exists() {
         return Err(RouchError::DatabaseError(format!(
             "backup destination {} already exists; nothing was changed. If an earlier \
@@ -1576,12 +1225,10 @@ fn backup_logical(db: &Database, dest: &Path) -> Result<Option<String>> {
             dest.display()
         )));
     }
-    let mut partial = dest.as_os_str().to_owned();
-    partial.push(".partial");
-    let partial = PathBuf::from(partial);
+    let partial = with_suffix(dest, ".partial");
     // Exclusive creation: never overwrite anything, including a partial copy
     // left by an interrupted attempt.
-    fs::OpenOptions::new()
+    let file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&partial)
@@ -1603,14 +1250,13 @@ fn backup_logical(db: &Database, dest: &Path) -> Result<Option<String>> {
             })
         })?;
 
-    let result = copy_and_verify(db, &partial).and_then(|()| {
+    let result = (|| -> Result<()> {
+        // Before it holds any data: the file may be private.
+        copy_ownership(path, &file)?;
+        drop(file);
+        old.copy_to(&partial)?;
+        fault::hit("backup:verify")?;
         fault::hit("backup:before_rename")?;
-        // redb's commit already made the copy durable. Opened for writing:
-        // Windows cannot flush a file opened read-only.
-        fs::OpenOptions::new()
-            .write(true)
-            .open(&partial)?
-            .sync_all()?;
         if dest.exists() {
             return Err(RouchError::DatabaseError(format!(
                 "backup destination {} appeared during the backup",
@@ -1619,7 +1265,7 @@ fn backup_logical(db: &Database, dest: &Path) -> Result<Option<String>> {
         }
         fs::rename(&partial, dest)?;
         Ok(())
-    });
+    })();
     if let Err(e) = result {
         let _ = fs::remove_file(&partial);
         return Err(RouchError::DatabaseError(format!(
@@ -1642,123 +1288,6 @@ fn backup_logical(db: &Database, dest: &Path) -> Result<Option<String>> {
             partial.display()
         )
     }))
-}
-
-fn copy_and_verify(db: &Database, partial: &Path) -> Result<()> {
-    let source = db_err!(db.begin_read())?;
-    let multimaps: Vec<String> = db_err!(source.list_multimap_tables())?
-        .map(|t| t.name().to_string())
-        .collect();
-    let mut names: Vec<String> = db_err!(source.list_tables())?
-        .map(|t| t.name().to_string())
-        .collect();
-    names.extend(multimaps.iter().cloned());
-    let mut tables = Vec::new();
-    for name in &names {
-        match BACKUP_TABLES.iter().find(|(known, _)| known == name) {
-            Some(&(known, u64_keys)) if !multimaps.contains(name) => tables.push((known, u64_keys)),
-            _ => {
-                return Err(RouchError::DatabaseError(format!(
-                    "the file holds a table rouchdb did not create ({:?}), which the backup \
-                     cannot copy. Copy the file yourself while no program has it open, then \
-                     upgrade without a backup",
-                    name
-                )));
-            }
-        }
-    }
-
-    {
-        let backup = durable_file::create(
-            redb::Builder::new().set_cache_size(UPGRADE_CACHE_BYTES),
-            partial,
-        )?;
-        let mut txn = db_err!(backup.begin_write())?;
-        txn.set_two_phase_commit(true);
-        for &(name, u64_keys) in &tables {
-            if u64_keys {
-                copy_table(&source, &txn, TableDefinition::<u64, &[u8]>::new(name))?;
-            } else {
-                copy_table(&source, &txn, TableDefinition::<&str, &[u8]>::new(name))?;
-            }
-        }
-        db_err!(txn.commit())?;
-    }
-
-    fault::hit("backup:verify")?;
-    let backup = open_for_upgrade(partial)?;
-    let copy = db_err!(backup.begin_read())?;
-    let mut copied: Vec<String> = db_err!(copy.list_tables())?
-        .map(|t| t.name().to_string())
-        .collect();
-    copied.sort();
-    let mut expected: Vec<String> = tables.iter().map(|(n, _)| n.to_string()).collect();
-    expected.sort();
-    if copied != expected || db_err!(copy.list_multimap_tables())?.next().is_some() {
-        return Err(RouchError::DatabaseError(format!(
-            "verification failed: the copy has tables {:?}, expected {:?}",
-            copied, expected
-        )));
-    }
-    for &(name, u64_keys) in &tables {
-        if u64_keys {
-            verify_table(&source, &copy, TableDefinition::<u64, &[u8]>::new(name))?;
-        } else {
-            verify_table(&source, &copy, TableDefinition::<&str, &[u8]>::new(name))?;
-        }
-    }
-    Ok(())
-}
-
-fn copy_table<K: redb::Key + 'static>(
-    source: &ReadTransaction,
-    dest: &WriteTransaction,
-    def: TableDefinition<K, &[u8]>,
-) -> Result<()> {
-    let from = db_err!(source.open_table(def))?;
-    let mut to = db_err!(dest.open_table(def))?;
-    for entry in db_err!(from.iter())? {
-        let (key, value) = db_err!(entry)?;
-        db_err!(to.insert(key.value(), value.value()))?;
-    }
-    Ok(())
-}
-
-/// Compare two tables entry by entry, key and value bytes.
-fn verify_table<K: redb::Key + 'static>(
-    source: &ReadTransaction,
-    copy: &ReadTransaction,
-    def: TableDefinition<K, &[u8]>,
-) -> Result<()> {
-    use redb::ReadableTableMetadata;
-    let a = db_err!(source.open_table(def))?;
-    let b = db_err!(copy.open_table(def))?;
-    let mismatch = || {
-        RouchError::DatabaseError(format!(
-            "verification failed: table {} differs from the source",
-            def.name()
-        ))
-    };
-    if db_err!(a.len())? != db_err!(b.len())? {
-        return Err(mismatch());
-    }
-    let mut left = db_err!(a.iter())?;
-    let mut right = db_err!(b.iter())?;
-    loop {
-        match (left.next(), right.next()) {
-            (None, None) => return Ok(()),
-            (Some(x), Some(y)) => {
-                let (xk, xv) = db_err!(x)?;
-                let (yk, yv) = db_err!(y)?;
-                if K::as_bytes(&xk.value()).as_ref() != K::as_bytes(&yk.value()).as_ref()
-                    || xv.value() != yv.value()
-                {
-                    return Err(mismatch());
-                }
-            }
-            _ => return Err(mismatch()),
-        }
-    }
 }
 
 /// Make the creation or rename of `path` durable (a no-op where directories cannot be opened).
@@ -1821,21 +1350,30 @@ mod fault {
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::BTreeMap;
 
+    // Files of older versions are written with redb 2.
+    use redb2::{
+        Database, ReadTransaction, ReadableTable as _, TableDefinition, TableHandle as _,
+        WriteTransaction,
+    };
+
     use super::*;
+    use crate::analyze::{
+        ATTACHMENT_TABLE, CHANGES_TABLE, DOC_TABLE, LEGACY_META_TABLE, LOCAL_TABLE, REV_DATA_TABLE,
+    };
     use rouchdb_core::document::{
         AllDocsOptions, ChangesOptions, GetAttachmentOptions, GetOptions,
     };
     use rouchdb_core::rev_tree::build_path_from_revs;
 
-    /// Every table of an unguarded file: name -> (key bytes, value bytes).
+    /// Every table of an old file: name -> (key bytes, value bytes).
     type Snapshot = BTreeMap<String, Vec<(Vec<u8>, Vec<u8>)>>;
 
-    fn dump<K: redb::Key + 'static>(
+    fn dump<K: redb2::Key + 'static, V: redb2::Value + 'static>(
         txn: &ReadTransaction,
-        def: TableDefinition<K, &[u8]>,
+        def: TableDefinition<K, V>,
     ) -> Vec<(Vec<u8>, Vec<u8>)> {
         let table = txn.open_table(def).unwrap();
         table
@@ -1845,28 +1383,29 @@ mod tests {
                 let (k, v) = e.unwrap();
                 (
                     K::as_bytes(&k.value()).as_ref().to_vec(),
-                    v.value().to_vec(),
+                    V::as_bytes(&v.value()).as_ref().to_vec(),
                 )
             })
             .collect()
     }
 
-    /// The logical contents of a file without the format guard (a 0.4 file
-    /// or a backup), compared instead of bytes: redb rewrites its header on
-    /// open.
+    /// The contents of a file written with redb 2. Does not modify it.
     fn snapshot(path: &Path) -> Snapshot {
-        let db = Database::open(path).unwrap();
-        let txn = db.begin_read().unwrap();
+        let old = OldFile::open(path, 1 << 20).unwrap();
+        let txn = old.db.begin_read().unwrap();
         let names: Vec<String> = txn
             .list_tables()
             .unwrap()
             .map(|t| t.name().to_string())
             .collect();
+        let guarded = names.iter().any(|name| name == "rouchdb_meta");
         names
             .into_iter()
             .map(|name| {
                 let rows = if name == "changes" {
                     dump(&txn, TableDefinition::<u64, &[u8]>::new(&name))
+                } else if name == "metadata" && guarded {
+                    dump(&txn, TableDefinition::<&str, FormatGuard>::new(&name))
                 } else {
                     dump(&txn, TableDefinition::<&str, &[u8]>::new(&name))
                 };
@@ -2032,12 +1571,19 @@ mod tests {
         });
     }
 
+    fn new_file(path: &Path) -> PathBuf {
+        with_suffix(&fs::canonicalize(path).unwrap(), NEW_FILE_SUFFIX)
+    }
+
     fn with_backup(dest: Option<PathBuf>) -> OpenOptions {
         OpenOptions::new().upgrade(UpgradePolicy::WithBackup(dest))
     }
 
     fn assert_guarded(path: &Path) {
-        let db = Database::open(path).unwrap();
+        use super::LEGACY_META_TABLE;
+        use crate::META_TABLE;
+        use redb::ReadableDatabase as _;
+        let db = redb::Database::open(path).unwrap();
         let txn = db.begin_read().unwrap();
         assert!(txn.open_table(GUARD_TABLE).is_ok());
         // What rouchdb <= 0.4 does first: open `metadata` as bytes. It fails,
@@ -2067,15 +1613,22 @@ mod tests {
         assert!(db.upgrade_report().is_none());
         drop(db);
         assert_guarded(&path);
-        // Opening a current file writes nothing: not even a transaction.
-        let bytes = std::fs::read(&path).unwrap();
+        // Opening a current file changes none of its tables (redb writes its
+        // own bookkeeping when it closes the file).
+        let len = fs::metadata(&path).unwrap().len();
+        let dir2 = tempfile::tempdir().unwrap();
+        let contents = |name| {
+            let copy = dir2.path().join(name);
+            fs::copy(&path, &copy).unwrap();
+            downgrade(&copy, false);
+            snapshot(&copy)
+        };
+        let before = contents("before");
         let db = RedbAdapter::open(&path, "new").unwrap();
         assert_eq!(db.info().await.unwrap().doc_count, 0);
         drop(db);
-        assert!(
-            std::fs::read(&path).unwrap() == bytes,
-            "a current open modified the file"
-        );
+        assert_eq!(contents("after"), before);
+        assert_eq!(fs::metadata(&path).unwrap().len(), len);
     }
 
     #[tokio::test]
@@ -2104,7 +1657,7 @@ mod tests {
             std::fs::read(&path).unwrap() == raw,
             "refusing modified the file"
         );
-        assert!(!default_backup_path(&path, 0).exists());
+        assert!(!default_backup_path(&path, StoredFormat::Legacy).exists());
     }
 
     #[tokio::test]
@@ -2115,7 +1668,7 @@ mod tests {
         let before = snapshot(&path);
 
         let db = RedbAdapter::open_with(&path, "old", with_backup(None)).unwrap();
-        let backup = default_backup_path(&path, 0);
+        let backup = default_backup_path(&path, StoredFormat::Legacy);
         assert!(backup.ends_with("old.redb.rouchdb-0.4.bak"));
         let report = db.upgrade_report().unwrap().clone();
         assert_eq!(report.from, StoredFormat::Legacy);
@@ -2229,15 +1782,18 @@ mod tests {
         let path = dir.path().join("old.redb");
         sample_legacy(&path);
         let before = snapshot(&path);
-        let backup = default_backup_path(&path, 0);
+        let raw = fs::read(&path).unwrap();
+        let backup = default_backup_path(&path, StoredFormat::Legacy);
         let mut partial = backup.as_os_str().to_owned();
         partial.push(".partial");
 
         for point in [
             "backup:verify",
             "backup:before_rename",
+            "upgrade:verify",
             "upgrade:after_attachments",
             "upgrade:before_commit",
+            "upgrade:before_rename",
         ] {
             fault::set(Some(point));
             let result = RedbAdapter::open_with(&path, "old", with_backup(None));
@@ -2247,7 +1803,8 @@ mod tests {
                 err.to_string().contains("injected failure"),
                 "{point}: {err}"
             );
-            assert_eq!(snapshot(&path), before, "{point}");
+            assert!(fs::read(&path).unwrap() == raw, "{point}: file modified");
+            assert!(!new_file(&path).exists(), "{point}: new file left behind");
             assert!(!backup.exists(), "{point}: backup left behind");
             assert!(
                 !Path::new(&partial).exists(),
@@ -2294,12 +1851,28 @@ mod tests {
         fault::set(None);
         let report = result.unwrap();
         assert!(report.upgraded);
-        let backup = default_backup_path(&path, 0);
+        let backup = default_backup_path(&path, StoredFormat::Legacy);
         assert_eq!(snapshot(&backup), before);
         assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
         let text = report.to_string();
         assert!(text.contains("warning: the backup"), "{text}");
         assert!(text.contains("injected failure"), "{text}");
+        assert_guarded(&path);
+    }
+
+    /// Nor does the one after the new file gets its name fail the upgrade.
+    #[tokio::test]
+    async fn a_failed_directory_sync_after_the_upgrade_is_a_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.redb");
+        sample_legacy(&path);
+        fault::set(Some("upgrade:sync_dir"));
+        let result = RedbAdapter::upgrade(&path, UpgradePolicy::WithBackup(None));
+        fault::set(None);
+        let report = result.unwrap();
+        assert!(report.upgraded);
+        let text = report.to_string();
+        assert!(text.contains("warning: the file was upgraded"), "{text}");
         assert_guarded(&path);
     }
 
@@ -2312,59 +1885,270 @@ mod tests {
         result.unwrap();
     }
 
-    /// Issue 39: a power cut at any point of an upgrade that grows the file
-    /// leaves the old file or the upgraded one.
+    /// A power cut during an upgrade leaves the old file, untouched, or the
+    /// new one, complete: nothing but the rename changes what the path holds,
+    /// and by then everything in the new file is durable.
     #[tokio::test]
     async fn a_power_cut_during_the_upgrade_never_strands_the_file() {
-        use crate::durable_file::recorder::{Event, for_each_image, record_next};
+        use crate::durable_file::recorder::{Event, for_each_image, record_path};
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("old.redb");
-        sample_legacy(&path);
+        for (name, write) in [
+            ("0.4.redb", sample_legacy as fn(&Path)),
+            ("0.5.redb", sample_v05),
+        ] {
+            let path = dir.path().join(name);
+            write(&path);
+            let raw = fs::read(&path).unwrap();
+            let new = new_file(&path);
+
+            // Up to the rename, the path holds the old file.
+            let log = record_path(&new);
+            fault::set(Some("upgrade:before_rename"));
+            let result = RedbAdapter::upgrade(&path, UpgradePolicy::InPlaceNoBackup);
+            fault::set(None);
+            result.unwrap_err();
+            assert!(fs::read(&path).unwrap() == raw, "{name}");
+            assert!(matches!(log.lock().unwrap().last(), Some(Event::Sync)));
+
+            // Whatever a cut leaves of the new file, the next attempt works.
+            let mut upgraded = 0;
+            let images = for_each_image(&log, |image| {
+                let what = format!("{name}: {}", image.description);
+                fs::write(&path, &raw).unwrap();
+                fs::write(&new, &image.contents).unwrap();
+                let report = RedbAdapter::upgrade(&path, UpgradePolicy::InPlaceNoBackup)
+                    .unwrap_or_else(|e| panic!("{what}: {e}"));
+                assert!(report.upgraded && !new.exists(), "{what}");
+                upgraded += 1;
+            });
+            assert!(images > 20 && upgraded == images, "{images}");
+
+            // After the rename, what is durable is the whole new file.
+            fs::write(&path, &raw).unwrap();
+            let log = record_path(&new);
+            RedbAdapter::upgrade(&path, UpgradePolicy::InPlaceNoBackup).unwrap();
+            let mut last = Vec::new();
+            for_each_image(&log, |image| last = image.contents);
+            assert!(last == fs::read(&path).unwrap(), "{name}");
+            assert_guarded(&path);
+        }
+    }
+
+    /// Give a current file the form older versions wrote: with redb 2, and
+    /// for a development build (`pre_release`) the metadata in `metadata`.
+    pub(crate) fn downgrade(path: &Path, pre_release: bool) {
+        use redb::{ReadableDatabase as _, TableHandle as _};
+        let old = with_suffix(path, ".downgraded");
         {
-            // The upgrade rewrites this attachment, for which the file has
-            // to grow.
+            let from = redb::Database::open(path).unwrap();
+            let from = from.begin_read().unwrap();
+            let to = Database::create(&old).unwrap();
+            let to = to.begin_write().unwrap();
+            for table in from.list_tables().unwrap() {
+                let name = table.name();
+                match name {
+                    "metadata" => continue,
+                    "changes" => {
+                        let mut to = to.open_table(CHANGES_TABLE).unwrap();
+                        let table = from.open_table(crate::CHANGES_TABLE).unwrap();
+                        for entry in table.iter().unwrap() {
+                            let (key, value) = entry.unwrap();
+                            to.insert(key.value(), value.value()).unwrap();
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
+                let new_name = match name {
+                    "rouchdb_meta" if pre_release => "metadata",
+                    _ => name,
+                };
+                let mut to = to
+                    .open_table(TableDefinition::<&str, &[u8]>::new(new_name))
+                    .unwrap();
+                let table = redb::TableDefinition::<&str, &[u8]>::new(name);
+                for entry in from.open_table(table).unwrap().iter().unwrap() {
+                    let (key, value) = entry.unwrap();
+                    to.insert(key.value(), value.value()).unwrap();
+                }
+            }
+            if !pre_release {
+                let guard = TableDefinition::<&str, FormatGuard>::new("metadata");
+                to.open_table(guard)
+                    .unwrap()
+                    .insert(GUARD_KEY, FormatGuard)
+                    .unwrap();
+            }
+            to.commit().unwrap();
+        }
+        fs::rename(old, path).unwrap();
+    }
+
+    /// A file as rouchdb 0.5 writes it.
+    fn sample_v05(path: &Path) {
+        sample_legacy(path);
+        RedbAdapter::upgrade(path, UpgradePolicy::InPlaceNoBackup).unwrap();
+        downgrade(path, false);
+    }
+
+    /// Issue 61: a 0.5 file is refused untouched, and converted on request
+    /// with all of its contents.
+    #[tokio::test]
+    async fn files_of_0_5_are_refused_then_converted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.redb");
+        sample_v05(&path);
+        let raw = fs::read(&path).unwrap();
+        let before = snapshot(&path);
+
+        for options in [
+            OpenOptions::new(),
+            OpenOptions::new().upgrade(UpgradePolicy::Refuse),
+        ] {
+            let error = RedbAdapter::open_with(&path, "app", options).err().unwrap();
+            assert!(matches!(error, RouchError::UpgradeRequired { .. }));
+            let error = error.to_string();
+            assert!(error.contains("rouchdb 0.5 or earlier"), "{error}");
+        }
+        let dry = RedbAdapter::inspect_upgrade(&path).unwrap();
+        assert_eq!((dry.from, dry.upgraded), (StoredFormat::V05, false));
+        assert_eq!((dry.doc_count, dry.doc_del_count), (3, 0));
+        let text = dry.to_string();
+        assert!(text.contains("app.redb.rouchdb-0.5.bak"), "{text}");
+        assert!(!text.contains("compact"), "{text}");
+        assert!(fs::read(&path).unwrap() == raw, "modified");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+
+        let db = RedbAdapter::open_with(&path, "app", with_backup(None)).unwrap();
+        let report = db.upgrade_report().unwrap();
+        let backup = default_backup_path(&path, StoredFormat::V05);
+        assert!(report.upgraded);
+        assert_eq!(report.backup.as_deref(), Some(backup.as_path()));
+        let text = report.to_string();
+        assert!(text.contains("still opens in rouchdb 0.5"), "{text}");
+        assert!(fs::read(&backup).unwrap() == raw, "not an exact copy");
+        let options = GetOptions::default();
+        assert_eq!(db.get("a", options.clone()).await.unwrap().data["v"], 3);
+        assert_eq!(db.get_local("ck").await.unwrap()["last_seq"], "42");
+        drop(db);
+        assert_guarded(&path);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+
+        // Every table holds what it held.
+        downgrade(&path, false);
+        assert_eq!(snapshot(&path), before);
+    }
+
+    /// A file that was not closed cleanly is read without repairing it.
+    // Windows does not let the file be copied while it is open.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn an_unclean_old_file_is_converted_without_modifying_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.redb");
+        sample_v05(&path);
+        let before = snapshot(&path);
+        let unclean = dir.path().join("unclean.redb");
+        {
+            // Copied while open, and before the last changes are durable.
+            let db = Database::open(&path).unwrap();
+            let mut txn = db.begin_write().unwrap();
+            txn.set_durability(redb2::Durability::None);
+            put(&txn, LOCAL_TABLE, "lost", b"{}");
+            txn.commit().unwrap();
+            fs::copy(&path, &unclean).unwrap();
+        }
+        let raw = fs::read(&unclean).unwrap();
+        assert!(raw != fs::read(&path).unwrap());
+        assert_eq!(RedbAdapter::inspect_upgrade(&unclean).unwrap().doc_count, 3);
+        assert!(fs::read(&unclean).unwrap() == raw, "modified");
+        let policy = UpgradePolicy::WithBackup(None);
+        let backup = RedbAdapter::upgrade(&unclean, policy).unwrap().backup;
+        assert!(fs::read(backup.unwrap()).unwrap() == raw);
+        downgrade(&unclean, false);
+        assert_eq!(snapshot(&unclean), before);
+    }
+
+    /// Redb 2 (older versions of rouchdb) and redb 4 see each other's locks.
+    #[test]
+    fn an_old_file_in_use_is_not_converted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.redb");
+        sample_v05(&path);
+        let db = Database::open(&path).unwrap();
+        for result in [
+            RedbAdapter::upgrade(&path, UpgradePolicy::WithBackup(None)),
+            RedbAdapter::inspect_upgrade(&path),
+        ] {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("already open"), "{error}");
+        }
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        drop(db);
+        RedbAdapter::upgrade(&path, UpgradePolicy::InPlaceNoBackup).unwrap();
+        let _db = redb::Database::open(&path).unwrap();
+        assert!(matches!(
+            Database::open(&path),
+            Err(redb2::DatabaseError::DatabaseAlreadyOpen)
+        ));
+    }
+
+    /// A process that opened the old file before another one converted it
+    /// gets the lock afterwards: it must not convert it again.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_converted_meanwhile_is_not_converted_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.redb");
+        sample_v05(&path);
+        let replaced = dir.path().join("replaced");
+        fs::hard_link(&path, &replaced).unwrap();
+        RedbAdapter::upgrade(&path, UpgradePolicy::InPlaceNoBackup).unwrap();
+        assert!(OldFile::open(&path, 1 << 20).is_err());
+        // The other hard link still names the old file.
+        assert_eq!(
+            RedbAdapter::inspect_upgrade(&replaced).unwrap().from,
+            StoredFormat::V05
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_upgrade_keeps_links_and_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        fs::create_dir(&data).unwrap();
+        let path = data.join("app.redb");
+        sample_v05(&path);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let link = dir.path().join("link.redb");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        let report = RedbAdapter::upgrade(&link, UpgradePolicy::WithBackup(None)).unwrap();
+        assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+        for file in [&path, &report.backup.unwrap()] {
+            let mode = fs::metadata(file).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "{}", file.display());
+        }
+        assert_guarded(&path);
+    }
+
+    #[test]
+    fn a_0_5_file_with_a_foreign_table_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.redb");
+        sample_v05(&path);
+        {
             let db = Database::open(&path).unwrap();
             let txn = db.begin_write().unwrap();
-            let bytes = vec![b'x'; 1_100_000];
-            let doc = legacy_record(&one_rev_tree(), 1_000);
-            put(&txn, DOC_TABLE, "big", &doc);
-            put(
-                &txn,
-                REV_DATA_TABLE,
-                &rev_data_key("big", &format!("1-{}", hex(1))),
-                &body(serde_json::json!({}), serde_json::json!({"a": att(&bytes)})),
-            );
-            put(&txn, ATTACHMENT_TABLE, "big\0a", &bytes);
-            change(&txn, 1_000, "big");
+            put(&txn, TableDefinition::new("mine"), "k", b"v");
             txn.commit().unwrap();
         }
-        let old = snapshot(&path);
-        let log = record_next();
-        RedbAdapter::upgrade(&path, UpgradePolicy::InPlaceNoBackup).unwrap();
-        assert!(
-            log.lock()
-                .unwrap()
-                .iter()
-                .any(|event| matches!(event, Event::SetLen(_))),
-            "the file has to grow"
-        );
-
-        let copy = dir.path().join("image.redb");
-        let mut upgraded = 0;
-        let images = for_each_image(&log, |image| {
-            fs::write(&copy, &image.contents).unwrap();
-            let what = image.description;
-            let report =
-                RedbAdapter::inspect_upgrade(&copy).unwrap_or_else(|e| panic!("{what}: {e}"));
-            if report.from == StoredFormat::Current {
-                upgraded += 1;
-                assert_guarded(&copy);
-                assert_eq!(report.doc_count, 4, "{what}");
-            } else {
-                assert!(snapshot(&copy) == old, "{what}");
-            }
-        });
-        assert!((1..images).contains(&upgraded), "{upgraded} of {images}");
+        let raw = fs::read(&path).unwrap();
+        let error = RedbAdapter::upgrade(&path, UpgradePolicy::WithBackup(None)).unwrap_err();
+        assert!(error.to_string().contains("\"mine\""), "{error}");
+        assert!(fs::read(&path).unwrap() == raw, "modified");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     /// Without a backup, the advice does not mention one.
@@ -2413,7 +2197,7 @@ mod tests {
             "the dry run modified the file"
         );
         assert_eq!(snapshot(&path), before);
-        assert!(!default_backup_path(&path, 0).exists());
+        assert!(!default_backup_path(&path, StoredFormat::Legacy).exists());
         // Refuse is not an upgrade policy for upgrade().
         assert!(matches!(
             RedbAdapter::upgrade(&path, UpgradePolicy::Refuse),
@@ -2455,7 +2239,7 @@ mod tests {
         // No revision data of the moved documents is left behind.
         {
             let txn = db.inner.db.begin_read().unwrap();
-            let revs = txn.open_table(REV_DATA_TABLE).unwrap();
+            let revs = txn.open_table(crate::REV_DATA_TABLE).unwrap();
             assert!(rev_data_keys(&revs, "_local/cfg").unwrap().is_empty());
             assert!(rev_data_keys(&revs, "_local/gone").unwrap().is_empty());
         }
@@ -2496,7 +2280,7 @@ mod tests {
             "{msg}"
         );
         assert_eq!(snapshot(&path), before);
-        assert!(!default_backup_path(&path, 0).exists());
+        assert!(!default_backup_path(&path, StoredFormat::Legacy).exists());
     }
 
     #[tokio::test]
@@ -2707,7 +2491,7 @@ mod tests {
         assert_eq!(db.info().await.unwrap().doc_count, 4);
         // No upper-case key is left.
         let txn = db.inner.db.begin_read().unwrap();
-        let revs = txn.open_table(REV_DATA_TABLE).unwrap();
+        let revs = txn.open_table(crate::REV_DATA_TABLE).unwrap();
         for entry in revs.iter().unwrap() {
             let (key, _) = entry.unwrap();
             assert!(!key.value().contains(upper), "{:?}", key.value());
@@ -2861,7 +2645,7 @@ mod tests {
             );
         }
         assert_eq!(snapshot(&path), before);
-        assert!(!default_backup_path(&path, 0).exists());
+        assert!(!default_backup_path(&path, StoredFormat::Legacy).exists());
 
         // Once deleted in 0.4 it is a tombstone, which is dropped.
         {
@@ -2897,12 +2681,12 @@ mod tests {
             "{msg}"
         );
         assert_eq!(snapshot(&path), before);
-        assert!(!default_backup_path(&path, 0).exists());
+        assert!(!default_backup_path(&path, StoredFormat::Legacy).exists());
     }
 
     /// Files of unreleased 0.5 builds (schema 1 or 2 in the unguarded
-    /// `metadata` table, maybe with a security document) are upgraded on a
-    /// plain open, keeping the security document.
+    /// `metadata` table, maybe with a security document) are upgraded keeping
+    /// the security document.
     #[tokio::test]
     async fn pre_release_files_are_relocated_with_their_security() {
         let dir = tempfile::tempdir().unwrap();
@@ -2928,35 +2712,20 @@ mod tests {
             })
             .await
             .unwrap();
-            // Back to the development layout: everything in `metadata`.
-            let txn = db.inner.db.begin_write().unwrap();
-            let entries: Vec<(String, Vec<u8>)> = {
-                let meta = txn.open_table(META_TABLE).unwrap();
-                meta.iter()
-                    .unwrap()
-                    .map(|e| {
-                        let (k, v) = e.unwrap();
-                        (k.value().to_string(), v.value().to_vec())
-                    })
-                    .collect()
-            };
-            txn.delete_table(GUARD_TABLE).unwrap();
-            txn.delete_table(META_TABLE).unwrap();
-            {
-                let mut legacy = txn.open_table(LEGACY_META_TABLE).unwrap();
-                for (k, v) in &entries {
-                    legacy.insert(k.as_str(), v.as_slice()).unwrap();
-                }
-            }
-            txn.commit().unwrap();
         }
+        make_pre_release(&path);
+        // As any older file, only upgraded on request.
+        assert!(matches!(
+            RedbAdapter::open(&path, "dev"),
+            Err(RouchError::UpgradeRequired { .. })
+        ));
         let before = snapshot(&path);
-        let db = RedbAdapter::open(&path, "dev").unwrap();
+        let db = RedbAdapter::open_with(&path, "dev", with_backup(None)).unwrap();
         let report = db.upgrade_report().unwrap().clone();
         assert_eq!(report.from, StoredFormat::PreRelease { schema: 2 });
-        // A plain open backs the file up first, under a name that says 0.4
+        // The backup has a name that says 0.4
         // cannot open it.
-        let backup = default_backup_path(&path, 2);
+        let backup = default_backup_path(&path, StoredFormat::PreRelease { schema: 2 });
         assert!(backup.ends_with("dev.redb.rouchdb-0.5-pre.bak"));
         assert!(report.upgraded);
         assert_eq!(report.backup.as_deref(), Some(backup.as_path()));
@@ -2973,27 +2742,7 @@ mod tests {
 
     /// Turn a current file back into the layout of a development build.
     fn make_pre_release(path: &Path) {
-        let db = Database::open(path).unwrap();
-        let txn = db.begin_write().unwrap();
-        let entries: Vec<(String, Vec<u8>)> = {
-            let meta = txn.open_table(META_TABLE).unwrap();
-            meta.iter()
-                .unwrap()
-                .map(|e| {
-                    let (k, v) = e.unwrap();
-                    (k.value().to_string(), v.value().to_vec())
-                })
-                .collect()
-        };
-        txn.delete_table(GUARD_TABLE).unwrap();
-        txn.delete_table(META_TABLE).unwrap();
-        {
-            let mut legacy = txn.open_table(LEGACY_META_TABLE).unwrap();
-            for (k, v) in &entries {
-                legacy.insert(k.as_str(), v.as_slice()).unwrap();
-            }
-        }
-        txn.commit().unwrap();
+        downgrade(path, true);
     }
 
     #[tokio::test]
@@ -3013,7 +2762,7 @@ mod tests {
         let text = report.to_string();
         assert!(text.contains("No backup was written"), "{text}");
         assert!(!text.contains("rouchdb 0.4 can no longer"), "{text}");
-        assert!(!default_backup_path(&path, 2).exists());
+        assert!(!default_backup_path(&path, StoredFormat::PreRelease { schema: 2 }).exists());
 
         // A refusal names the development build, not 0.4.
         drop(db);
@@ -3029,11 +2778,13 @@ mod tests {
             );
             txn.commit().unwrap();
         }
-        let err = RedbAdapter::open(&path, "dev").err().expect("refused");
+        let err = RedbAdapter::open_with(&path, "dev", with_backup(None))
+            .err()
+            .expect("refused");
         let msg = err.to_string();
         assert!(msg.contains("development build"), "{msg}");
         assert!(!msg.contains("rouchdb 0.4,"), "{msg}");
-        assert!(!default_backup_path(&path, 2).exists());
+        assert!(!default_backup_path(&path, StoredFormat::PreRelease { schema: 2 }).exists());
     }
 
     #[tokio::test]
@@ -3068,7 +2819,9 @@ mod tests {
             put(&txn, TableDefinition::new("mine"), "k", b"v");
             txn.commit().unwrap();
         }
-        let err = RedbAdapter::open(&path, "other").err().expect("refused");
+        let err = RedbAdapter::open_with(&path, "other", with_backup(None))
+            .err()
+            .expect("refused");
         assert!(err.to_string().contains("not a rouchdb database"), "{err}");
         let before = snapshot(&path);
         assert_eq!(before.keys().collect::<Vec<_>>(), ["mine"]);
@@ -3111,9 +2864,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("future.redb");
         {
-            let db = Database::create(&path).unwrap();
+            let db = redb::Database::create(&path).unwrap();
             let txn = db.begin_write().unwrap();
-            txn.open_table(TableDefinition::<&str, FutureGuard>::new("metadata"))
+            txn.open_table(redb::TableDefinition::<&str, FutureGuard>::new("metadata"))
                 .unwrap();
             txn.commit().unwrap();
         }

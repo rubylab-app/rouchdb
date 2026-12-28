@@ -3,7 +3,7 @@
 The `rouchdb-adapter-redb` crate provides persistent local storage backed by
 [redb](https://github.com/cberner/redb), a pure-Rust embedded key-value store
 with ACID transactions. This document describes the on-disk format of
-rouchdb 0.5 (tables, keys and values), how files written by older versions
+rouchdb 0.6 (tables, keys and values), how files written by older versions
 are upgraded, and the transactional guarantees.
 
 ## Why redb
@@ -19,7 +19,7 @@ are upgraded, and the transactional guarantees.
 
 ## Table Schema
 
-A 0.5 file has seven tables:
+A file has seven tables, the same as in rouchdb 0.5:
 
 ```
 +--------------------------+----------------+-------------+-----------------+
@@ -207,7 +207,9 @@ a table with a different type, so rouchdb 0.1–0.4 fail in `open` with
 database error: metadata is of type Table<&str, rouchdb-format-2 (this file requires rouchdb >= 0.5)>
 ```
 
-before writing anything. The guard is created in the same transaction that
+before writing anything. (They can only read the type in files of rouchdb 0.5:
+since 0.6 the format of the file itself stops them first, with a panic or an
+error inside redb 2.) The guard is created in the same transaction that
 creates or upgrades the file, `destroy()` keeps it, and its type name must
 never change (every 0.5 file stores it). A future incompatible format would
 install a different guard type; 0.5 reports that type's name when it cannot
@@ -235,30 +237,31 @@ at it in a read transaction:
 | The file has | `open` |
 |--------------|--------|
 | no tables (a new file) | creates, in one write transaction, the seven tables, a fresh `MetaRecord` (`update_seq` 0, new UUID, current `schema`) and the guard |
-| the guard (a 0.5 file) | writes nothing (unless a table is missing); a newer `schema` is refused |
-| an unguarded `"metadata"` without `schema` (rouchdb ≤ 0.4) | returns `RouchError::UpgradeRequired` and changes nothing, unless `OpenOptions::upgrade` allows the upgrade |
-| an unguarded `"metadata"` with `schema` 1 or 2 (unreleased 0.5 builds) | upgrades it automatically, after a verified backup to `<file>.rouchdb-0.5-pre.bak` (unless the policy is `InPlaceNoBackup`) |
+| the guard | writes nothing (unless a table is missing); a newer `schema` is refused |
 | other tables only | refuses the file ("not a rouchdb database") |
 | a `"metadata"` table of another type | refuses the file, naming that type |
+
+A file written by rouchdb 0.5 or earlier does not get this far: redb 4 refuses
+its format after reading the header. `open` then returns
+`RouchError::UpgradeRequired` and changes nothing, unless
+`OpenOptions::upgrade` allows the upgrade.
 
 An empty file is treated as a new one. Any other file that is not a redb
 database is refused and left as it is.
 
 ### Power Loss
 
-redb 2.x has two moments in which losing power (killing the process is not
-enough) leaves a file that cannot be opened again, although no committed data
-is lost. rouchdb opens every file through a small storage backend
-(`durable_file.rs`) that closes both:
+While redb creates a file, losing power (killing the process is not enough)
+would leave a file that cannot be opened again, although it holds nothing: redb
+writes its magic number last, and before that the file is neither empty nor a
+database. rouchdb opens every file through a small storage backend
+(`durable_file.rs`) that keeps the marker `rouchdb\x1a\n` in that place
+meanwhile, so `open` recognizes an unfinished file and creates it again.
+`upgrade` and `inspect_upgrade` refuse it.
 
-- **While the file grows.** redb extends the file and writes a header that
-  describes the larger layout with a single sync, and a disk may keep only the
-  header. The backend syncs the new length first. This costs one more sync each
-  time the file grows, not on each commit.
-- **While the file is created.** redb writes its magic number last; before
-  that, the file is neither empty nor a database. The backend keeps the marker
-  `rouchdb\x1a\n` in that place meanwhile, so `open` recognizes an unfinished
-  file and creates it again. `upgrade` and `inspect_upgrade` refuse it.
+redb 2, which rouchdb 0.5 used, had the same problem each time a file grew.
+redb 4 does not, and the tests that simulate a power cut at every sync check
+it.
 
 After creating a file, its directory is synced too where the system allows it.
 A finished file is the same as one written by redb alone. All of this relies on
@@ -266,17 +269,40 @@ the disk honouring flush requests.
 
 Files stranded by rouchdb 0.5.1 or earlier are not repaired.
 
-## Upgrading Files Written by rouchdb ≤ 0.4
+### Locking
 
+redb locks the file while it is open, so a second process gets an "already
+open" error. rouchdb stays on redb 4 because its lock is also seen by the redb 2
+of older rouchdb versions; redb 5 uses another kind of lock, which on Linux they
+would not notice.
+
+## Upgrading Files Written by Older Versions
+
+rouchdb 0.5 and earlier used redb 2, whose file format redb 4 cannot read.
 `RedbAdapter::upgrade(path, policy)`, `rouchdb migrate <path>` and
-`open_with` with `UpgradePolicy::WithBackup` / `InPlaceNoBackup` run the
-upgrade in three steps. The file is opened with a 32 MiB page cache (redb's
-default is 1 GiB) and records and attachments are handled one at a time, so
-memory stays small whatever the file size; `open_with` then reopens the
-upgraded file with the default cache.
+`open_with` with `UpgradePolicy::WithBackup` / `InPlaceNoBackup` write a new
+file and put it in the place of the old one.
 
-**1. Analysis (read only).** From one read transaction, the upgrade works
-out everything it will write, and the report:
+The old file is read with redb 2, which rouchdb keeps only for this. (It is
+planned to go in rouchdb 1.0: from then on, upgrade such a file with a 0.x
+release first.) redb 2
+writes to every file it opens, at least its header, so it gets a view of the
+file whose changes stay in memory (`old_file.rs`): **nothing writes to the old
+file**, also if it was not closed cleanly. It stays locked during the whole
+upgrade.
+
+redb 2.6 has its own in-place conversion (`Database::upgrade`). rouchdb does not
+use it, because a power cut during the conversion of a file that was not closed
+cleanly could leave one that no version of redb opens.
+
+Pages are cached up to 32 MiB (redb's default is 1 GiB) and records and
+attachments are handled one at a time, so memory stays small whatever the file
+size.
+
+**1. Analysis (read only).** For a file of rouchdb 0.5 this is only its
+metadata: its tables do not change. For one of rouchdb 0.4 or earlier, the
+upgrade works out from one read transaction everything it will change, and the
+report:
 
 1. Read every entry of the old `"metadata"` table.
 2. Compute the digest of every attachment stored under
@@ -302,43 +328,40 @@ out everything it will write, and the report:
    upgrade.
 
 A record that cannot be decoded stops the upgrade here with an error naming
-it; nothing is skipped. `RedbAdapter::inspect_upgrade`
-(`rouchdb migrate --dry-run`) is this step alone: it never opens a write
-transaction, so the file is not modified (not even redb's free-page
-bookkeeping) and no disk space is used.
+it; nothing is skipped. So does a table rouchdb did not create.
+`RedbAdapter::inspect_upgrade` (`rouchdb migrate --dry-run`) is this step
+alone: the file is not modified and no disk space is used.
 
-**2. Backup** (`WithBackup`, default path `<file>.rouchdb-0.4.bak`, or
-`<file>.rouchdb-0.5-pre.bak` for a development-build file). While the file
-is open (redb's file lock is held), every table is copied entry by entry
-from one read transaction into `<backup>.partial` with the same table types,
-committed, reopened and compared entry by entry (keys and values) with the
-source, synced (the file is opened for writing, which Windows requires to
-flush it), then renamed to the backup path and the directory synced. The
-backup path must not exist; on any error before the rename the partial copy
-is removed and the source, which is only read, is unchanged. If only the
-directory sync fails, the backup is complete and the upgrade goes on with a
-warning in the report. The backup opens in 0.4 exactly like the original. A
-table rouchdb did not create makes the backup fail (copy the file yourself
-and upgrade without a backup). After a crash, a leftover `<backup>.partial`
-is not a backup (delete it); a `<backup>` is complete, as it is only renamed
-into place once verified.
+**2. Backup** (`WithBackup`). The default path is `<file>.rouchdb-0.5.bak`,
+`<file>.rouchdb-0.4.bak` for a file of rouchdb 0.4 or earlier, or
+`<file>.rouchdb-0.5-pre.bak` for one of an unreleased 0.5 development build. The
+file is copied byte for byte into `<backup>.partial`, synced, compared with the
+original, renamed to the backup path, and the directory synced. The backup path
+must not exist; on any error before the rename the partial copy is removed. If
+only the directory sync fails, the backup is complete and the upgrade goes on
+with a warning in the report. After a crash, a leftover `<backup>.partial` is
+not a backup (delete it); a `<backup>` is complete, as it only gets its name once
+verified.
 
-**3. Upgrade.** One write transaction with two-phase commit applies the
-plan, so the file is upgraded completely or not at all (an error or a crash
-before the commit leaves it as it was): re-key
-the attachment bytes, move the `_local/` documents, rewrite the revision
-trees and body keys, write the `MetaRecord` (and the security document, if
-any) to `rouchdb_meta`, delete the old `"metadata"` table and create the
-guard. If this step fails before the commit, the backup made for the
-attempt is removed (it would block a retry); if the commit itself fails, it
-is kept, since the file may then be either the old one or the upgraded one.
+**3. New file.** Every table is copied to `<file>.rouchdb-upgrading`, and the
+copy is reopened and compared with the original, entry by entry. For a file of
+rouchdb 0.4 or earlier, one more transaction applies the plan: re-key the
+attachment bytes, move the `_local/` documents, rewrite the revision trees and
+body keys, write the `MetaRecord` (and the security document, if any) to
+`rouchdb_meta`, delete the old `"metadata"` table and create the guard. The file
+gets the permissions of the old one and, if possible, its owner, and is synced.
 
-**Disk space.** redb copies every page the transaction changes and keeps
-the old pages until the commit, so the upgrade needs about twice the file
-size of free space; the backup needs about the file size again (about three
-times in total).
+**4. Replacement.** The new file is renamed over the old one, and the directory
+synced. The rename is atomic, so whatever interrupts the upgrade, the path holds
+the old file, unchanged, or the new one, complete. An unfinished new file is
+replaced by the next attempt. After an error, the new file and the backup made
+for that attempt are removed.
 
-**The first `compact()` after the upgrade** deletes every non-leaf body 0.4
+**Disk space.** The new file needs about the size of the old one (up to twice as
+much for a file of rouchdb 0.4 or earlier, whose attachments are written twice),
+and the backup needs the size of the old file again.
+
+**The first `compact()` after upgrading a 0.4 file** deletes every non-leaf body 0.4
 kept (0.4's `compact` did nothing) and the attachment bytes only those bodies
 referenced.
 
@@ -393,8 +416,9 @@ Used during replication:
 
 ## Transactional Guarantees
 
-- **Atomicity.** A `bulk_docs` call, an attachment write, a purge, a
-  compaction and an upgrade are each one redb transaction.
+- **Atomicity.** A `bulk_docs` call, an attachment write, a purge and a
+  compaction are each one redb transaction. An upgrade replaces the file with
+  one rename.
 - **Durability.** Once `commit()` returns, data is on disk (redb fsyncs).
 - **Consistency.** The sequence and counts in the `MetaRecord` always match
   the documents; each document has exactly one change entry.
@@ -409,7 +433,7 @@ Used during replication:
   bodies and, when the tree becomes empty, the document.
 - `destroy()` deletes and recreates every table except the guard, and resets
   the metadata (new UUID, `update_seq` 0, no security document). The file
-  stays on disk, still a 0.5 file, and the handle keeps working as a new,
+  stays on disk, and the handle keeps working as a new,
   empty database. Once committed, it sends `ChangeNotice::reset()` to the
   subscribers, so live replications to or from the file start over.
 

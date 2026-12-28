@@ -144,7 +144,7 @@ The foundation crate. Everything else depends on it.
 
 ### `rouchdb-compat-tests` (not published)
 
-**Responsibility:** Cross-version tests. Depends on the released `rouchdb-core` and `rouchdb-adapter-redb` 0.4.0 from crates.io (renamed `rouchdb04-*`) next to the workspace crates, and checks that 0.4 files are refused and upgraded without loss by this version and that 0.4 refuses 0.5 files.
+**Responsibility:** Cross-version tests. Depends on the released `rouchdb-core` and `rouchdb-adapter-redb` 0.4.0 and 0.5.1 from crates.io (renamed `rouchdb04-*` and `rouchdb05-*`) next to the workspace crates, and checks that their files are refused and upgraded without loss by this version and that they do not open, or damage, newer files.
 
 **Key files:**
 - `tests/redb_0_4_to_0_5.rs`

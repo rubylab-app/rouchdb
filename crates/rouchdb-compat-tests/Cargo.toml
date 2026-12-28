@@ -1,6 +1,6 @@
 [package]
 name = "rouchdb-compat-tests"
-description = "Cross-version tests: files written by rouchdb 0.4 (from crates.io) read, refused and upgraded by this version"
+description = "Cross-version tests: files written by rouchdb 0.4 and 0.5 (from crates.io) read, refused and upgraded by this version"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,12 +10,15 @@ repository.workspace = true
 publish = false
 
 [dev-dependencies]
-# The released 0.4 crates, exactly as users have them.
+# The released crates, exactly as users have them.
 rouchdb04-core = { package = "rouchdb-core", version = "=0.4.0" }
 rouchdb04-redb = { package = "rouchdb-adapter-redb", version = "=0.4.0" }
+rouchdb05-core = { package = "rouchdb-core", version = "=0.5.1" }
+rouchdb05-redb = { package = "rouchdb-adapter-redb", version = "=0.5.1" }
 rouchdb-core = { path = "../rouchdb-core" }
 rouchdb-adapter-redb = { path = "../rouchdb-adapter-redb" }
-redb = "2.3"
+# The version those releases use.
+redb = "2.6"
 serde_json = "1.0.106"
 tempfile = "3.1.0"
 tokio = { version = "1.37", features = ["macros", "rt-multi-thread"] }

@@ -1,77 +1,153 @@
-//! Opening redb files so that a power cut never leaves one that cannot be
-//! opened again.
+//! Opening redb files so that a power cut while one is being created never
+//! leaves a file that cannot be opened again.
 //!
-//! redb 2.x has two windows in which losing power (not just the process)
-//! strands the file, although nothing committed is lost:
-//!
-//! - **Growth.** A commit that needs a larger file extends it and writes a
-//!   header describing the larger layout, with one sync for both. If only the
-//!   header reaches the disk, every later open panics. redb 4.2 fixed this
-//!   (cberner/redb@fd82ced), but cannot open the files redb 2.x writes.
-//! - **Creation.** redb writes its magic number last. Until then the file is
-//!   not empty and not a database, so every later open refuses it.
-//!
-//! [`DurableFile`] sits between redb and the file and closes both: a larger
-//! length is durable before anything written after it, and a file being
+//! redb writes its magic number last. Until then a new file is not empty and
+//! not a database, so every later open refuses it, although it holds
+//! nothing. [`DurableFile`] sits between redb and the file: a file being
 //! created starts with [`CREATING`], so an unfinished one is recognized and
 //! started again. A finished file is byte for byte what redb writes.
 
 use std::fs;
 use std::io;
+use std::ops::Bound;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use redb::backends::FileBackend;
-use redb::{Builder, Database, DatabaseError, StorageBackend};
+use redb::{BackendError, Builder, Database, DatabaseError, StorageBackend};
 use rouchdb_core::error::{Result, RouchError};
 
 /// What a file starts with while it is being created, in the place of redb's
 /// magic number (same length). Later versions have to recognize the files
 /// that this one leaves unfinished: do not change it.
-const CREATING: [u8; 9] = *b"rouchdb\x1a\n";
+pub(crate) const CREATING: [u8; 9] = *b"rouchdb\x1a\n";
 
 /// What a finished redb file starts with (redb does not export it).
-const REDB_MAGIC: [u8; 9] = *b"redb\x1a\n\xa9\r\n";
+pub(crate) const REDB_MAGIC: [u8; 9] = *b"redb\x1a\n\xa9\r\n";
+
+/// Whether a file of `len` bytes with this `start` (as many bytes as
+/// [`CREATING`] has, or the whole file) is empty, or its creation was
+/// interrupted: it holds nothing, and can be started again.
+pub(crate) fn is_unfinished(len: u64, start: &[u8]) -> bool {
+    // Without the marker: its own write was cut after the file got its
+    // length (or the file is empty).
+    start == CREATING || (len <= CREATING.len() as u64 && start.iter().all(|byte| *byte == 0))
+}
+
+pub(crate) fn unfinished_message(path: &Path) -> String {
+    format!(
+        "{}: the file holds no database (it is empty, or its creation was interrupted)",
+        path.display()
+    )
+}
+
+/// Forward redb's locking to the wrapped file: without it, nothing would
+/// lock the file.
+macro_rules! forward_locks {
+    ($file:ident) => {
+        fn close(&self) -> io::Result<()> {
+            self.$file.close()
+        }
+        fn try_lock_range(
+            &self,
+            start: Bound<u64>,
+            end: Bound<u64>,
+        ) -> std::result::Result<bool, BackendError> {
+            self.$file.try_lock_range(start, end)
+        }
+        fn try_lock_shared_range(
+            &self,
+            start: Bound<u64>,
+            end: Bound<u64>,
+        ) -> std::result::Result<bool, BackendError> {
+            self.$file.try_lock_shared_range(start, end)
+        }
+        fn lock_range(
+            &self,
+            start: Bound<u64>,
+            end: Bound<u64>,
+        ) -> std::result::Result<(), BackendError> {
+            self.$file.lock_range(start, end)
+        }
+        fn lock_shared_range(
+            &self,
+            start: Bound<u64>,
+            end: Bound<u64>,
+        ) -> std::result::Result<(), BackendError> {
+            self.$file.lock_shared_range(start, end)
+        }
+        fn unlock_range(
+            &self,
+            start: Bound<u64>,
+            end: Bound<u64>,
+        ) -> std::result::Result<(), BackendError> {
+            self.$file.unlock_range(start, end)
+        }
+        fn query_lock_range(
+            &self,
+            start: Bound<u64>,
+            end: Bound<u64>,
+        ) -> std::result::Result<bool, BackendError> {
+            self.$file.query_lock_range(start, end)
+        }
+    };
+}
 
 /// The file of a redb database.
 #[derive(Debug)]
 struct DurableFile {
-    /// Holds redb's lock on the file.
     file: Box<dyn StorageBackend>,
+    /// Create a database in an empty or unfinished file (else refuse it).
+    create: bool,
     /// The file still starts with [`CREATING`].
     creating: AtomicBool,
+    /// Set once the start of the file has been checked.
+    checked: AtomicBool,
+    /// Why the file was refused.
+    refusal: Arc<OnceLock<Refusal>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Refusal {
+    Unfinished,
+    NotADatabase,
 }
 
 impl DurableFile {
-    /// The first bytes, as many as [`CREATING`] has or the whole file.
-    fn start(&self) -> io::Result<Vec<u8>> {
-        let len = self.file.len()?.min(CREATING.len() as u64);
-        self.file.read(0, len as usize)
-    }
-
-    /// Whether the file is empty, or a creation of it was interrupted: it
-    /// holds nothing, and can be started again.
-    fn is_unfinished(&self) -> io::Result<bool> {
+    /// Refuse a file that is not a database, and mark one that redb is
+    /// about to initialize.
+    fn check(&self) -> io::Result<()> {
         let len = self.file.len()?;
-        let start = self.start()?;
-        // Without the marker: its own write was cut after the file got its
-        // length (or the file is empty).
-        Ok(start == CREATING
-            || (len <= CREATING.len() as u64 && start.iter().all(|byte| *byte == 0)))
-    }
-
-    /// Make the file one that redb initializes.
-    fn start_creation(&self) -> io::Result<()> {
-        self.file.set_len(CREATING.len() as u64)?;
-        self.file.write(0, &CREATING)?;
-        self.file.sync_data(false)?;
-        self.creating.store(true, Ordering::Release);
-        Ok(())
+        let mut start = vec![0; len.min(CREATING.len() as u64) as usize];
+        self.file.read(0, &mut start)?;
+        let refusal = if is_unfinished(len, &start) {
+            if self.create {
+                self.file.set_len(CREATING.len() as u64)?;
+                self.file.write(0, &CREATING)?;
+                self.file.sync_data()?;
+                self.creating.store(true, Ordering::Release);
+                return Ok(());
+            }
+            Refusal::Unfinished
+        } else if start != REDB_MAGIC {
+            Refusal::NotADatabase
+        } else {
+            return Ok(());
+        };
+        let _ = self.refusal.set(refusal);
+        Err(io::Error::other("not a database"))
     }
 }
 
 impl StorageBackend for DurableFile {
     fn len(&self) -> io::Result<u64> {
+        // redb asks for the length first, once it holds the lock: before
+        // that, another process may be creating the file.
+        if !self.checked.load(Ordering::Acquire) {
+            self.check()?;
+            self.checked.store(true, Ordering::Release);
+        }
         let len = self.file.len()?;
         // redb only initializes an empty file.
         if len == CREATING.len() as u64 && self.creating.load(Ordering::Acquire) {
@@ -80,23 +156,16 @@ impl StorageBackend for DurableFile {
         Ok(len)
     }
 
-    fn read(&self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
-        self.file.read(offset, len)
+    fn read(&self, offset: u64, out: &mut [u8]) -> io::Result<()> {
+        self.file.read(offset, out)
     }
 
     fn set_len(&self, len: u64) -> io::Result<()> {
-        let grows = len > self.file.len()?;
-        self.file.set_len(len)?;
-        // Not needed to shrink: redb first syncs the header of the smaller
-        // layout, and a file longer than its layout opens.
-        if grows {
-            self.file.sync_data(false)?;
-        }
-        Ok(())
+        self.file.set_len(len)
     }
 
-    fn sync_data(&self, eventual: bool) -> io::Result<()> {
-        self.file.sync_data(eventual)
+    fn sync_data(&self) -> io::Result<()> {
+        self.file.sync_data()
     }
 
     fn write(&self, offset: u64, data: &[u8]) -> io::Result<()> {
@@ -112,66 +181,91 @@ impl StorageBackend for DurableFile {
         }
         self.file.write(offset, data)
     }
+
+    forward_locks!(file);
 }
 
-/// [`Builder::create`]: open the database at `path`, creating it if there is
-/// no file, or an empty or unfinished one.
-pub(crate) fn create(builder: &Builder, path: &Path) -> Result<Database> {
-    let mut options = fs::OpenOptions::new();
-    options.read(true).write(true).create(true).truncate(false);
-    let file = lock(io_err(options.open(path))?)?;
-    if io_err(file.is_unfinished())? {
-        io_err(file.start_creation())?;
+/// What [`create`] and [`open`] find.
+pub(crate) enum Opened {
+    Database(Database),
+    /// The file was written with redb 2 (rouchdb 0.5 or earlier). It was
+    /// only read.
+    OldFileFormat,
+}
+
+/// Open the database at `path`, creating it if there is no file, or an empty
+/// or unfinished one.
+pub(crate) fn create(builder: &Builder, path: &Path) -> Result<Opened> {
+    open_file(builder, path, true)
+}
+
+/// Open the existing database at `path`. An empty or unfinished file is
+/// refused and left as it is.
+pub(crate) fn open(builder: &Builder, path: &Path) -> Result<Opened> {
+    open_file(builder, path, false)
+}
+
+/// Make everything written to the closed file at `path` durable.
+pub(crate) fn sync_all(path: &Path) -> io::Result<()> {
+    // For writing: Windows cannot flush a file opened read-only.
+    fs::OpenOptions::new().write(true).open(path)?.sync_all()?;
+    #[cfg(test)]
+    recorder::synced(path);
+    Ok(())
+}
+
+/// Refuse a file that another program has open.
+///
+/// redb does it too, but on Windows it waits, without a limit, for a byte
+/// that redb 2 (rouchdb 0.5 and earlier) locks with the rest of the file for
+/// as long as it has it open. This lock is released before redb takes its
+/// own; if another open meets it, redb tries again.
+#[cfg(windows)]
+fn refuse_locked(file: &fs::File) -> Result<()> {
+    match file.try_lock() {
+        Ok(()) => Ok(file.unlock()?),
+        Err(fs::TryLockError::WouldBlock) => Err(RouchError::DatabaseError(
+            DatabaseError::DatabaseAlreadyOpen.to_string(),
+        )),
+        // redb decides what to do without locks.
+        Err(fs::TryLockError::Error(_)) => Ok(()),
     }
-    open_locked(builder, file, path)
 }
 
-/// [`Builder::open`]: open the existing database at `path`. An empty or
-/// unfinished file is refused and left as it is.
-pub(crate) fn open(builder: &Builder, path: &Path) -> Result<Database> {
+fn open_file(builder: &Builder, path: &Path, create: bool) -> Result<Opened> {
     let mut options = fs::OpenOptions::new();
     options.read(true).write(true);
-    let file = lock(io_err(options.open(path))?)?;
-    // Under the lock: another process may be creating the file.
-    if io_err(file.is_unfinished())? {
-        return Err(RouchError::DatabaseError(format!(
-            "{}: the file holds no database (it is empty, or its creation was interrupted)",
-            path.display()
-        )));
+    if create {
+        options.create(true).truncate(false);
     }
-    open_locked(builder, file, path)
-}
-
-/// Report an I/O error as redb's own functions do.
-fn io_err<T>(result: io::Result<T>) -> Result<T> {
-    result.map_err(|e| RouchError::DatabaseError(DatabaseError::from(e).to_string()))
-}
-
-fn lock(file: fs::File) -> Result<DurableFile> {
-    let file: Box<dyn StorageBackend> =
-        Box::new(FileBackend::new(file).map_err(|e| RouchError::DatabaseError(e.to_string()))?);
+    let file = db_err!(options.open(path).map_err(DatabaseError::from))?;
+    #[cfg(windows)]
+    refuse_locked(&file)?;
+    let file: Box<dyn StorageBackend> = Box::new(db_err!(FileBackend::new(file))?);
     #[cfg(test)]
-    let file = recorder::wrap(file);
-    Ok(DurableFile {
+    let file = recorder::wrap(file, path);
+    let refusal = Arc::new(OnceLock::new());
+    let file = DurableFile {
         file,
+        create,
         creating: AtomicBool::new(false),
-    })
-}
-
-/// Open a file that is a database, or that [`DurableFile::start_creation`]
-/// has just started.
-fn open_locked(builder: &Builder, file: DurableFile, path: &Path) -> Result<Database> {
-    // Checked here because redb 2.3 initializes a database over any file
-    // that is not one.
-    if !file.creating.load(Ordering::Acquire) && io_err(file.start())? != REDB_MAGIC {
-        return Err(RouchError::DatabaseError(format!(
+        checked: AtomicBool::new(false),
+        refusal: refusal.clone(),
+    };
+    match (builder.create_with_backend(file), refusal.get()) {
+        (Ok(db), _) => Ok(Opened::Database(db)),
+        (Err(DatabaseError::UpgradeRequired(_)), _) => Ok(Opened::OldFileFormat),
+        (Err(_), Some(Refusal::Unfinished)) => {
+            Err(RouchError::DatabaseError(unfinished_message(path)))
+        }
+        (Err(_), Some(Refusal::NotADatabase)) => Err(RouchError::DatabaseError(format!(
             "{}: not a rouchdb database, or one whose creation was interrupted under rouchdb \
              0.5.1 or earlier (such a file holds no data and can be deleted); the file was not \
              modified",
             path.display()
-        )));
+        ))),
+        (Err(e), None) => Err(RouchError::DatabaseError(e.to_string())),
     }
-    db_err!(builder.create_with_backend(file))
 }
 
 // ---------------------------------------------------------------------------
@@ -184,9 +278,11 @@ fn open_locked(builder: &Builder, file: DurableFile, path: &Path) -> Result<Data
 pub(crate) mod recorder {
     use std::cell::RefCell;
     use std::io;
+    use std::ops::Bound;
+    use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex};
 
-    use redb::StorageBackend;
+    use redb::{BackendError, StorageBackend};
 
     #[derive(Debug, Clone)]
     pub(crate) enum Event {
@@ -203,6 +299,7 @@ pub(crate) mod recorder {
 
     thread_local! {
         static NEXT: RefCell<Option<Log>> = const { RefCell::new(None) };
+        static PATH: RefCell<Option<(PathBuf, Log)>> = const { RefCell::new(None) };
     }
 
     /// Record the next file opened on this thread (only that one).
@@ -212,11 +309,33 @@ pub(crate) mod recorder {
         log
     }
 
-    pub(super) fn wrap(file: Box<dyn StorageBackend>) -> Box<dyn StorageBackend> {
-        let Some(log) = NEXT.with(|next| next.borrow_mut().take()) else {
+    /// Record what happens to the file at `path` whenever it is opened on
+    /// this thread.
+    pub(crate) fn record_path(path: &Path) -> Log {
+        let log = Log::default();
+        PATH.set(Some((path.to_path_buf(), log.clone())));
+        log
+    }
+
+    fn log_of(path: &Path) -> Option<Log> {
+        PATH.with_borrow(|recorded| match recorded {
+            Some((recorded, log)) if recorded == path => Some(log.clone()),
+            _ => None,
+        })
+    }
+
+    pub(super) fn synced(path: &Path) {
+        if let Some(log) = log_of(path) {
+            log.lock().unwrap().push(Event::Sync);
+        }
+    }
+
+    pub(super) fn wrap(file: Box<dyn StorageBackend>, path: &Path) -> Box<dyn StorageBackend> {
+        let Some(log) = NEXT.take().or_else(|| log_of(path)) else {
             return file;
         };
-        let contents = file.read(0, file.len().unwrap() as usize).unwrap();
+        let mut contents = vec![0; file.len().unwrap() as usize];
+        file.read(0, &mut contents).unwrap();
         log.lock().unwrap().push(Event::Opened(contents));
         Box::new(Recorder { file, log })
     }
@@ -231,15 +350,15 @@ pub(crate) mod recorder {
         fn len(&self) -> io::Result<u64> {
             self.file.len()
         }
-        fn read(&self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
-            self.file.read(offset, len)
+        fn read(&self, offset: u64, out: &mut [u8]) -> io::Result<()> {
+            self.file.read(offset, out)
         }
         fn set_len(&self, len: u64) -> io::Result<()> {
             self.log.lock().unwrap().push(Event::SetLen(len));
             self.file.set_len(len)
         }
         // Tests do not lose power: skip the sync, which is slow.
-        fn sync_data(&self, _eventual: bool) -> io::Result<()> {
+        fn sync_data(&self) -> io::Result<()> {
             self.log.lock().unwrap().push(Event::Sync);
             Ok(())
         }
@@ -248,6 +367,7 @@ pub(crate) mod recorder {
             self.log.lock().unwrap().push(event);
             self.file.write(offset, data)
         }
+        forward_locks!(file);
     }
 
     /// A file that a power cut can leave.
@@ -416,27 +536,6 @@ mod tests {
             })
         });
         assert!(images > 100, "{images}");
-    }
-
-    /// A larger length is durable before anything else is written; a smaller
-    /// one costs no sync.
-    #[test]
-    fn only_growing_syncs() {
-        let dir = tempfile::tempdir().unwrap();
-        let log = record_next();
-        let file = lock(fs::File::create_new(dir.path().join("f")).unwrap()).unwrap();
-        for len in [100, 200, 200, 50] {
-            file.set_len(len).unwrap();
-        }
-        let events: Vec<_> = log.lock().unwrap()[1..]
-            .iter()
-            .map(|event| match event {
-                Event::SetLen(len) => *len,
-                Event::Sync => 0,
-                event => panic!("{event:?}"),
-            })
-            .collect();
-        assert_eq!(events, [100, 0, 200, 0, 200, 50]);
     }
 
     /// The unfinished files that `open` starts again; `upgrade` and

@@ -1,12 +1,12 @@
 # rouchdb-cli
 
-Command-line tool for [RouchDB](https://github.com/rubylab-app/rouchdb) database files: inspect, query and edit `.redb` files, replicate them with CouchDB, compact them, and upgrade files written by rouchdb 0.4.
+Command-line tool for [RouchDB](https://github.com/rubylab-app/rouchdb) database files: inspect, query and edit `.redb` files, replicate them with CouchDB, compact them, and upgrade files written by older versions.
 
 ```bash
 cargo install rouchdb-cli
 ```
 
-This installs the `rouchdb` binary. It requires Rust 1.88 or later.
+This installs the `rouchdb` binary. It requires Rust 1.90 or later.
 
 ## Reading
 
@@ -42,7 +42,7 @@ failure (including a `replicate` or `import` that only partly succeeded).
 ```bash
 rouchdb replicate mydb.redb http://admin:password@localhost:5984/mydb  # Sync
 rouchdb compact mydb.redb                                              # Compact
-rouchdb migrate mydb.redb                  # Upgrade a file written by rouchdb 0.4 (backup first)
+rouchdb migrate mydb.redb                  # Upgrade a file written by rouchdb 0.5 or earlier (backup first)
 ```
 
 To keep the CouchDB password out of shell history and `ps`, `replicate` reads
