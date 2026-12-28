@@ -342,10 +342,7 @@ impl LiveChangesStream {
         };
         let strip_docs = apply_selector(&mut opts);
         let last_seq = opts.since.clone();
-        let next_heartbeat = opts
-            .heartbeat
-            .filter(|_| opts.live)
-            .map(|d| Instant::now() + d);
+        let next_heartbeat = opts.heartbeat.filter(|_| opts.live).map(deadline_after);
         Self {
             adapter,
             receiver,
@@ -442,11 +439,10 @@ impl LiveChangesStream {
 
     /// Start waiting for new changes.
     fn enter_waiting(&mut self) {
-        let now = Instant::now();
         self.state = LiveStreamState::Waiting;
-        self.next_poll = Some(now + self.opts.poll_interval);
+        self.next_poll = Some(deadline_after(self.opts.poll_interval));
         if self.idle_deadline.is_none() {
-            self.idle_deadline = self.opts.timeout.map(|t| now + t);
+            self.idle_deadline = self.opts.timeout.map(deadline_after);
         }
     }
 
@@ -460,7 +456,7 @@ impl LiveChangesStream {
                 .saturating_mul(1u32 << self.failures.min(8))
                 .min(MAX_RETRY_DELAY);
             self.enter_waiting();
-            self.next_poll = Some(Instant::now() + delay);
+            self.next_poll = Some(deadline_after(delay));
         } else {
             self.state = LiveStreamState::Finished;
         }
@@ -553,7 +549,7 @@ impl LiveChangesStream {
                     if let Some(heartbeat) = self.next_heartbeat
                         && now >= heartbeat
                     {
-                        self.next_heartbeat = self.opts.heartbeat.map(|d| now + d);
+                        self.next_heartbeat = self.opts.heartbeat.map(deadline_after);
                         return Some(ChangesEvent::Heartbeat);
                     }
 
@@ -565,7 +561,7 @@ impl LiveChangesStream {
                         continue;
                     }
                     let fetched = self.fetch_changes().await;
-                    self.next_poll = Some(Instant::now() + self.opts.poll_interval);
+                    self.next_poll = Some(deadline_after(self.opts.poll_interval));
                     if let Err(e) = fetched {
                         return Some(self.fetch_failed(e));
                     }
@@ -624,6 +620,13 @@ impl LiveChangesStream {
             }
         }
     }
+}
+
+/// The time `delay` from now, or the far future when it is too long to
+/// represent (`Duration::MAX`).
+fn deadline_after(delay: Duration) -> Instant {
+    const FAR_FUTURE: Duration = Duration::from_secs(30 * 365 * 24 * 60 * 60);
+    Instant::now() + delay.min(FAR_FUTURE)
 }
 
 /// Sleep until `deadline`, or forever when there is none.
@@ -964,6 +967,26 @@ mod tests {
         }
         assert!(start.elapsed() < HOUR, "waited {:?}", start.elapsed());
         handle.cancel();
+    }
+
+    #[tokio::test]
+    async fn intervals_too_long_to_represent_do_not_panic() {
+        let opts = || ChangesStreamOptions {
+            live: true,
+            poll_interval: Duration::MAX,
+            timeout: Some(Duration::MAX),
+            heartbeat: Some(Duration::MAX),
+            ..Default::default()
+        };
+        let db = Arc::new(MemoryAdapter::new("n"));
+        put_doc(db.as_ref(), "a", serde_json::json!({})).await;
+        let (mut rx, handle) = live_changes(db.clone(), opts());
+        assert_eq!(rx.recv().await.unwrap().id, "a");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        put_doc(db.as_ref(), "b", serde_json::json!({})).await;
+        assert_eq!(rx.recv().await.unwrap().id, "b");
+        handle.cancel();
+        assert!(rx.recv().await.is_none());
     }
 
     #[tokio::test(start_paused = true)]

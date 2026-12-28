@@ -51,6 +51,7 @@ pub fn local_apps() -> (tempfile::TempDir, Vec<LocalApp>) {
 }
 
 /// A captured response.
+#[derive(Debug)]
 pub struct Resp {
     pub status: StatusCode,
     pub headers: HeaderMap,
@@ -140,4 +141,45 @@ pub fn q(value: serde_json::Value) -> String {
         }
     }
     out
+}
+
+/// A point where a test holds some work: the work waits in [`Gate::pass`]
+/// once the gate is closed, until the test opens it.
+#[derive(Clone)]
+pub struct Gate {
+    closed: Arc<tokio::sync::watch::Sender<bool>>,
+    arrived: Arc<tokio::sync::Notify>,
+}
+
+impl Gate {
+    pub fn new(closed: bool) -> Gate {
+        Gate {
+            closed: Arc::new(tokio::sync::watch::Sender::new(closed)),
+            arrived: Arc::default(),
+        }
+    }
+
+    pub fn close(&self) {
+        self.closed.send_replace(true);
+    }
+
+    pub fn open(&self) {
+        self.closed.send_replace(false);
+    }
+
+    pub async fn pass(&self) {
+        let mut closed = self.closed.subscribe();
+        if *closed.borrow() {
+            self.arrived.notify_one();
+        }
+        closed.wait_for(|closed| !closed).await.unwrap();
+    }
+
+    /// Wait until some work is held at the gate.
+    pub async fn arrival(&self) {
+        let arrived = self.arrived.notified();
+        tokio::time::timeout(std::time::Duration::from_secs(10), arrived)
+            .await
+            .expect("nothing arrived at the gate");
+    }
 }

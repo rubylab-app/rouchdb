@@ -64,14 +64,14 @@ let result = local.replicate_to_with_opts(&remote, ReplicationOptions {
 
 | Campo | Tipo | Default | Descripcion |
 |-------|------|---------|-------------|
-| `batch_size` | `u64` | `100` | Numero de cambios a procesar por iteracion |
+| `batch_size` | `u64` | `100` | Numero de cambios a procesar por iteracion. `0` significa el valor por defecto |
 | `batches_limit` | `u64` | `10` | Maximo numero de lotes a buffear |
 | `filter` | `Option<ReplicationFilter>` | `None` | Filtro opcional para replicacion selectiva |
 | `since` | `Option<Seq>` | `None` | Secuencia inicial (en vez de leer checkpoint) |
 | `checkpoint` | `bool` | `true` | Deshabilitar con `false` para no guardar/leer checkpoints |
 | `live` | `bool` | `false` | Habilitar replicacion continua |
 | `retry` | `bool` | `false` | Reintentar automaticamente en caso de error |
-| `poll_interval` | `Duration` | `500ms` | Intervalo de sondeo en modo continuo |
+| `poll_interval` | `Duration` | `500ms` | Intervalo de sondeo en modo continuo. `Duration::ZERO` significa el valor por defecto; `Duration::MAX` nunca sondea |
 | `back_off_function` | `Option<Box<dyn Fn(u32) -> Duration + Send + Sync>>` | `None` | Funcion de backoff para reintentos |
 
 ## Replicacion filtrada
@@ -232,8 +232,16 @@ handle.cancel();
 ```
 
 El `ReplicationHandle` controla la replicacion:
-- `handle.cancel()` detiene la replicacion.
+- `handle.cancel()` detiene la replicacion de inmediato, incluso en medio de una peticion.
 - Si se descarta el handle (Drop), la replicacion tambien se cancela.
+
+Que deja una cancelacion:
+
+- El lote en curso se abandona. El checkpoint se escribe despues de los documentos de cada lote, asi que una nueva replicacion continua desde el ultimo lote terminado y no pierde nada.
+- El ultimo evento es siempre un unico `Complete`. Su resultado cubre la pasada actual (o si no, la ultima) y cuenta los lotes terminados; el destino puede tener ademas documentos del lote abandonado. Si la replicacion estaba reintentando tras un error, `ok` es `false` y `errors` lo incluye.
+- Una escritura que un destino **redb** ya habia empezado se confirma igualmente, quiza poco despues de `Complete`, y el archivo sigue abierto hasta entonces.
+
+**Lee los eventos del receptor o descartalo.** El canal guarda 64 eventos: mientras esta lleno, la replicacion se detiene hasta que leas alguno. Descartar el receptor no detiene la replicacion, solo descarta los eventos.
 
 ## Manejo de errores
 
