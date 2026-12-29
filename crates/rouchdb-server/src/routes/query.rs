@@ -81,11 +81,14 @@ pub async fn find(
     } else {
         encode_bookmark(skip.saturating_add(response.docs.len() as u64))
     };
-    Ok(Json(serde_json::json!({
+    let mut reply = serde_json::json!({
         "docs": response.docs,
         "bookmark": bookmark,
-    }))
-    .into_response())
+    });
+    if let Some(warning) = response.warning {
+        reply["warning"] = warning.into();
+    }
+    Ok(Json(reply).into_response())
 }
 
 #[derive(Deserialize)]

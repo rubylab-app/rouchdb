@@ -17,7 +17,11 @@ use rouchdb::{
 };
 
 #[derive(Parser)]
-#[command(name = "rouchdb", about = "Inspect and query RouchDB redb databases")]
+#[command(
+    name = "rouchdb",
+    version,
+    about = "Inspect and query RouchDB redb databases"
+)]
 struct Cli {
     /// Pretty-print JSON output
     #[arg(short, long, global = true)]

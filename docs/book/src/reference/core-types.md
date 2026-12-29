@@ -225,7 +225,7 @@ pub struct AttachmentMeta {
 | `encoded_length` | `Option<u64>` | Size of the encoded bytes at the source. |
 | `data` | `Option<Vec<u8>>` | Inline binary data, if available. Omitted from serialization when `None`. |
 
-`AttachmentMeta` implements `Default`; `AttachmentMeta::new(content_type, bytes)` builds an inline attachment (digest and length computed), and `meta.to_json(data)` gives the CouchDB `_attachments` member (inline with `data`, a stub otherwise).
+`AttachmentMeta` implements `Default`; `AttachmentMeta::new(content_type, bytes)` builds an inline attachment (digest and length computed), and `meta.to_json(data)` gives the CouchDB `_attachments` member (inline with `data`, a stub otherwise; as in CouchDB, only stubs have `length` and `stub`).
 
 ---
 
@@ -641,12 +641,14 @@ Result of a Mango find query (from `rouchdb-query`).
 #[non_exhaustive]
 pub struct FindResponse {
     pub docs: Vec<serde_json::Value>,
+    pub warning: Option<String>,
 }
 ```
 
 | Field | Type | Description |
 |-------|------|-------------|
 | `docs` | `Vec<serde_json::Value>` | Matching documents as JSON values. Includes `_id` and `_rev` fields. If `fields` was specified in `FindOptions`, only the projected fields are present (plus `_id`). |
+| `warning` | `Option<String>` | CouchDB's `No matching index found, create an index to optimize query time.` when no index served the query. On an `http()` database, the server's own text, which may have more warnings, one per line. |
 
 ---
 

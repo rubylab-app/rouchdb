@@ -31,7 +31,7 @@ for doc in &result.docs {
 }
 ```
 
-The `FindResponse` contains a single field: `docs`, a `Vec<serde_json::Value>` of matching documents with `_id` and `_rev` included.
+The `FindResponse` has two fields: `docs`, a `Vec<serde_json::Value>` of matching documents with `_id` and `_rev` included, and `warning`, an `Option<String>` with CouchDB's advice to create an index when none served the query and every document was read.
 
 ### FindOptions
 

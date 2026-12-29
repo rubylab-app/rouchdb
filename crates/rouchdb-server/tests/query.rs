@@ -116,7 +116,41 @@ async fn find_rejects_invalid_bookmarks() {
 async fn find_without_matches_returns_nil_bookmark() {
     let (_db, app) = thirty_docs().await;
     let resp = post(&app, "/db/_find", json!({"selector": {"n": {"$gt": 1000}}})).await;
-    assert_eq!(resp.json(), json!({"docs": [], "bookmark": "nil"}));
+    assert_eq!(
+        resp.json(),
+        json!({"docs": [], "bookmark": "nil", "warning": NO_INDEX_WARNING})
+    );
+}
+
+/// CouchDB 3.5.1's text.
+const NO_INDEX_WARNING: &str = "No matching index found, create an index to optimize query time.";
+
+/// #77: `_find` warns when no index serves the query, and only then.
+#[tokio::test]
+async fn find_warns_without_an_index() {
+    let (_db, app) = thirty_docs().await;
+    let warning = async |selector: serde_json::Value| {
+        let resp = post(&app, "/db/_find", json!({"selector": selector})).await;
+        assert_eq!(resp.status, StatusCode::OK, "{selector}");
+        resp.json().get("warning").cloned()
+    };
+    let no_index = Some(json!(NO_INDEX_WARNING));
+
+    // CouchDB warns about its `_all_docs` index too.
+    for selector in [json!({"n": 3}), json!({}), json!({"_id": {"$gt": null}})] {
+        assert_eq!(warning(selector.clone()).await, no_index, "{selector}");
+    }
+    // It does not run this query at all.
+    assert_eq!(warning(json!({"$and": []})).await, None);
+
+    let index = json!({"index": {"fields": ["n"]}, "name": "by-n", "ddoc": "my-idx"});
+    post(&app, "/db/_index", index).await;
+    assert_eq!(warning(json!({"n": 3})).await, None);
+    assert_eq!(warning(json!({"n": 1000})).await, None);
+    assert_eq!(warning(json!({"other": 1})).await, no_index);
+
+    delete(&app, "/db/_index/my-idx/json/by-n").await;
+    assert_eq!(warning(json!({"n": 3})).await, no_index);
 }
 
 // ─── F63: persisted indexes ─────────────────────────────────────────────────

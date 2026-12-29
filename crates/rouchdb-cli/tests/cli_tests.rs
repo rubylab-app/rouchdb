@@ -28,6 +28,18 @@ async fn setup_db(docs: &[(&str, serde_json::Value)]) -> (TempDir, PathBuf) {
     (dir, db_path)
 }
 
+/// #81
+#[test]
+fn version_flag_prints_the_version() {
+    for flag in ["--version", "-V"] {
+        rouchdb_cmd().arg(flag).assert().success().stdout(concat!(
+            "rouchdb ",
+            env!("CARGO_PKG_VERSION"),
+            "\n"
+        ));
+    }
+}
+
 /// Create a database with `n` padded documents in a single transaction.
 async fn setup_bulk_db(n: usize, padding: usize) -> (TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
