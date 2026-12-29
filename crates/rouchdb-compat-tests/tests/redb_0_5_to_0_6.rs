@@ -159,7 +159,25 @@ macro_rules! facts {
 
 async fn facts_0_5(path: &Path) -> Value {
     let db = RedbAdapter05::open(path, "compat").unwrap();
-    facts!(&db, rouchdb05_core)
+    let mut facts = facts!(&db, rouchdb05_core);
+    without_inline_length_and_stub(&mut facts["docs"]);
+    facts
+}
+
+/// 0.5 sends `length` and `"stub": false` with the data of an attachment;
+/// later versions do not, like CouchDB.
+fn without_inline_length_and_stub(value: &mut Value) {
+    match value {
+        Value::Array(items) => items.iter_mut().for_each(without_inline_length_and_stub),
+        Value::Object(map) => {
+            if map.contains_key("data") && map.get("stub") == Some(&json!(false)) {
+                map.remove("length");
+                map.remove("stub");
+            }
+            map.values_mut().for_each(without_inline_length_and_stub);
+        }
+        _ => {}
+    }
 }
 
 /// 0.5 must fail to open the file, and leave it exactly as it was.

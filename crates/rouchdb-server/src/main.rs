@@ -8,6 +8,7 @@ use rouchdb_server::{AdminCredentials, parse_allowed_host, parse_cors_origin};
 #[derive(Parser)]
 #[command(
     name = "rouchdb-server",
+    version,
     about = "CouchDB-compatible HTTP server for RouchDB"
 )]
 struct Cli {

@@ -50,8 +50,13 @@ pub(crate) fn shape_doc(doc: &mut serde_json::Value, revs: bool, attachments: bo
     if !attachments && let Some(serde_json::Value::Object(atts)) = obj.get_mut("_attachments") {
         for meta in atts.values_mut() {
             if let Some(meta) = meta.as_object_mut()
-                && meta.remove("data").is_some()
+                && let Some(data) = meta.remove("data")
             {
+                // Only stubs carry the length: take it from the data.
+                let data = data.as_str().unwrap_or_default();
+                let padding = data.bytes().rev().take_while(|&b| b == b'=').count();
+                let length = (data.len() / 4 * 3).saturating_sub(padding);
+                meta.insert("length".into(), length.into());
                 meta.insert("stub".into(), serde_json::Value::Bool(true));
             }
         }

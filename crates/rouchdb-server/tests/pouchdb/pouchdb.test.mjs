@@ -268,14 +268,7 @@ async function contents(db) {
   const { rows } = await db.allDocs();
   const docs = rows.map(({ id, value }) => ({ id, rev: value.rev }));
   const { results } = await db.bulkGet({ docs, attachments: true });
-  return results.map(({ docs: [{ ok: doc }] }) => {
-    for (const attachment of Object.values(doc._attachments ?? {})) {
-      // Redundant next to `data`; only some servers send them.
-      delete attachment.length;
-      delete attachment.stub;
-    }
-    return doc;
-  });
+  return results.map(({ docs: [{ ok: doc }] }) => doc);
 }
 
 /** Asserts that two databases have the same live documents. */

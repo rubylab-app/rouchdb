@@ -934,7 +934,7 @@ impl Adapter for HttpAdapter {
                         .map(|d| {
                             // As CouchDB sent it (either member may be missing).
                             let mut doc = BulkGetDoc::ok(serde_json::Value::Null);
-                            doc.ok = d.ok.map(fill_inline_attachment_lengths);
+                            doc.ok = d.ok;
                             doc.error = d
                                 .error
                                 .map(|e| BulkGetError::new(e.id, e.rev, e.error, e.reason));
@@ -1195,25 +1195,6 @@ fn url_without_credentials(url: &str) -> String {
     }
 }
 
-/// CouchDB omits `length` (and `stub`) on attachments inlined with
-/// `attachments=true`; fill in the decoded length so the attachment is not
-/// rejected as malformed when the document is parsed.
-fn fill_inline_attachment_lengths(mut doc: serde_json::Value) -> serde_json::Value {
-    if let Some(atts) = doc.get_mut("_attachments").and_then(|a| a.as_object_mut()) {
-        for meta in atts.values_mut() {
-            if let Some(meta) = meta.as_object_mut()
-                && !meta.contains_key("length")
-                && let Some(data) = meta.get("data").and_then(|d| d.as_str())
-            {
-                let padding = data.bytes().rev().take_while(|&b| b == b'=').count();
-                let length = (data.len() / 4 * 3).saturating_sub(padding);
-                meta.insert("length".into(), serde_json::json!(length));
-            }
-        }
-    }
-    doc
-}
-
 /// Percent-encode a CouchDB document or attachment ID for safe URL use.
 ///
 /// Encodes all characters except unreserved ones (alphanumeric, `-`, `_`, `.`, `~`).
@@ -1256,7 +1237,7 @@ fn encode_query_key(value: &str) -> String {
 mod tests {
     use super::{
         CouchDbAllDocsResponse, CouchDbInfo, HttpAdapter, encode_doc_id, encode_query_key,
-        fill_inline_attachment_lengths, urlencoded, winning_open_rev,
+        urlencoded, winning_open_rev,
     };
     use rouchdb_core::adapter::Adapter;
     use rouchdb_core::document::{DbInfo, Seq};
@@ -1415,8 +1396,7 @@ mod tests {
             }}"#,
         )
         .unwrap();
-        let doc = rouchdb_core::document::Document::from_json(fill_inline_attachment_lengths(doc))
-            .unwrap();
+        let doc = rouchdb_core::document::Document::from_json(doc).unwrap();
         assert_eq!(doc.attachments["hi.txt"].data.as_deref(), Some(&b"hi!"[..]));
         assert_eq!(doc.attachments["hi.txt"].length, 3);
         assert_eq!(doc.attachments["one.bin"].length, 1);
@@ -2019,13 +1999,13 @@ mod tests {
             serde_json::json!({"docs": [{"id": "d", "rev": "2-b"}, {"id": "e"}]})
         );
 
-        // CouchDB omits `length` for inline data: it is filled in.
-        let doc = resp.results[0].docs[0].ok.as_ref().unwrap();
-        let lengths: Vec<_> = ["three.txt", "one.bin", "two.bin", "sized.bin"]
-            .iter()
-            .map(|a| doc["_attachments"][a]["length"].clone())
-            .collect();
-        assert_eq!(lengths, [3, 1, 2, 2].map(|n| serde_json::json!(n)));
+        // CouchDB omits `length` for inline data; it comes from the bytes.
+        let doc = resp.results[0].docs[0].ok.clone().unwrap();
+        assert!(doc["_attachments"]["three.txt"].get("length").is_none());
+        let doc = rouchdb_core::document::Document::from_json(doc).unwrap();
+        let lengths =
+            ["three.txt", "one.bin", "two.bin", "sized.bin"].map(|a| doc.attachments[a].length);
+        assert_eq!(lengths, [3, 1, 2, 2]);
         let err = resp.results[1].docs[0].error.as_ref().unwrap();
         assert_eq!(
             (

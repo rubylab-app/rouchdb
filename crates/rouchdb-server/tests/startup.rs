@@ -56,6 +56,21 @@ fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
+/// #81
+#[test]
+fn version_flag_prints_the_version() {
+    for flag in ["--version", "-V"] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_rouchdb-server"));
+        cmd.arg(flag).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let output = run(&mut cmd);
+        assert!(output.status.success(), "{flag}: {}", stderr(&output));
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim_end(),
+            concat!("rouchdb-server ", env!("CARGO_PKG_VERSION"))
+        );
+    }
+}
+
 #[test]
 fn non_loopback_address_without_admin_is_refused_before_opening_the_database() {
     let dir = tempfile::tempdir().unwrap();

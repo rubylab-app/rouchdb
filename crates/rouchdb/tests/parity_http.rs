@@ -396,6 +396,54 @@ async fn mango_find_with_index_http() {
         .unwrap();
 
     assert_eq!(result.docs.len(), 2);
+    assert_eq!(result.warning, None);
+}
+
+/// #77: a local database warns about the same queries as CouchDB, in the
+/// same words, and an `http()` database passes on CouchDB's warning.
+#[tokio::test]
+#[ignore = "requires CouchDB"]
+async fn find_warns_without_an_index_like_couchdb() {
+    let url = fresh_remote_db("find_warning").await;
+    let (remote, local) = (Database::http(&url), Database::memory("local"));
+    for db in [&remote, &local] {
+        db.put("a", serde_json::json!({"kind": "x", "n": 1}))
+            .await
+            .unwrap();
+    }
+    let mut warnings = Vec::new();
+    for indexed in [false, true] {
+        for db in [&remote, &local] {
+            if indexed {
+                db.create_index(IndexDefinition {
+                    name: "by-kind".into(),
+                    fields: vec![SortField::Simple("kind".into())],
+                    ddoc: Some("idx".into()),
+                })
+                .await
+                .unwrap();
+            }
+        }
+        for selector in [
+            serde_json::json!({"kind": "x"}),
+            serde_json::json!({"n": 1}),
+            serde_json::json!({}),
+            serde_json::json!({"_id": "a"}),
+            serde_json::json!({"$and": []}),
+        ] {
+            let opts = FindOptions {
+                selector: selector.clone(),
+                ..Default::default()
+            };
+            let expected = remote.find(opts.clone()).await.unwrap().warning;
+            let got = local.find(opts).await.unwrap().warning;
+            assert_eq!(got, expected, "{selector} indexed: {indexed}");
+            warnings.push(got.is_some());
+        }
+    }
+    let (without, with) = warnings.split_at(5);
+    assert_eq!(without, [true, true, true, true, false]);
+    assert_eq!(with, [false, true, true, true, false]);
 }
 
 /// #76: the local adapters embed documents with the same attachments as
@@ -440,17 +488,12 @@ async fn embedded_docs_have_attachments_like_couchdb() {
         };
         docs.push(db.find(opts).await.unwrap().docs.remove(0));
 
-        // The digest depends on whether CouchDB compresses the data, and
-        // only local adapters send `length` and `stub` with it (#78).
+        // The digest depends on whether CouchDB compresses the data.
         let atts: Vec<_> = docs
             .into_iter()
             .map(|mut doc| {
                 let att = doc["_attachments"]["a.txt"].as_object_mut().unwrap();
                 att.remove("digest").unwrap();
-                if att.contains_key("data") {
-                    att.remove("length");
-                    att.remove("stub");
-                }
                 serde_json::Value::Object(att.clone())
             })
             .collect();

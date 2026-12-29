@@ -6,6 +6,19 @@ This project follows [Semantic Versioning](https://semver.org/). Since we are pr
 
 ---
 
+## [Unreleased]
+
+### Added
+
+- **`FindResponse::warning`** ([#77](https://github.com/rubylab-app/rouchdb/issues/77)): `find` says when no index served the query and every document was read, with CouchDB's text, and `rouchdb-server` sends it as `warning` in `_find`, which PouchDB passes on to the developer. On an `http()` database it is the server's warning. CouchDB's other warnings (many documents examined for few results, an unusable `use_index`) are not produced.
+- **`--version`** ([#81](https://github.com/rubylab-app/rouchdb/issues/81)) in `rouchdb` and `rouchdb-server`.
+
+### Fixed
+
+- **Attachments sent with their data no longer have `length` and `"stub": false`**, as in CouchDB ([#78](https://github.com/rubylab-app/rouchdb/issues/78)). This applies to `Document::to_json`, `AttachmentMeta::to_json`, `bulk_get`, the documents read with `attachments: true` and `rouchdb-server`. Stubs keep both. `bulk_get` on an `http()` database no longer adds `length` to the documents of the server; `Document::from_json` takes it from the data.
+
+---
+
 ## [0.6.0] - 2026-12-28
 
 **Files written by rouchdb 0.5 or earlier must be converted once**, with `rouchdb migrate`, before this version opens them, and older versions cannot open them afterwards (see Changed). This release also follows CouchDB more closely: write validators, conflicts on deleted documents, Mango indexes per design document and attachments in embedded documents. PouchDB can connect to `rouchdb-server`, and live replication from CouchDB copies changes at once. Read the [migration guide](https://github.com/rubylab-app/rouchdb/blob/main/docs/book/src/upgrading/0.5-to-0.6.md) before upgrading.

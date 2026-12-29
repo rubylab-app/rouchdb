@@ -1770,7 +1770,9 @@ async fn remote_find(remote: &HttpAdapter, opts: &FindOptions) -> Result<Option<
                 Some(serde_json::Value::Array(docs)) => docs.clone(),
                 _ => Vec::new(),
             };
-            Ok(Some(FindResponse::new(docs)))
+            let mut found = FindResponse::new(docs);
+            found.warning = response["warning"].as_str().map(str::to_string);
+            Ok(Some(found))
         }
         Err((400, body)) if body["error"] == "no_usable_index" => Ok(None),
         Err((status, body)) => Err(remote_error(status, &body)),

@@ -469,20 +469,34 @@ pub enum SortDirection {
 /// Result of a find query.
 ///
 /// `#[non_exhaustive]`: fields may be added in minor releases (CouchDB also
-/// returns `bookmark` and `warning`). Build it with [`FindResponse::new`].
+/// returns `bookmark`). Build it with [`FindResponse::new`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct FindResponse {
     pub docs: Vec<serde_json::Value>,
+    /// Advice about the query, as CouchDB words it: that no index served it,
+    /// so every document was read. On an `http()` database it is the
+    /// server's own text, which may have other warnings, one per line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
+
+/// CouchDB's `warning` for a query that no index serves.
+const NO_INDEX_WARNING: &str = "No matching index found, create an index to optimize query time.";
 
 impl FindResponse {
     pub fn new(docs: Vec<serde_json::Value>) -> Self {
-        Self { docs }
+        Self {
+            docs,
+            warning: None,
+        }
     }
 }
 
 /// Execute a Mango find query against an adapter.
+///
+/// It reads every document, so the response has a `warning`, as CouchDB's
+/// does without an index (also for a selector on `_id`).
 ///
 /// The selector and sort are validated before any document is read;
 /// invalid ones return `BadRequest`.
@@ -497,7 +511,12 @@ pub async fn find(adapter: &dyn Adapter, opts: FindOptions) -> Result<FindRespon
         })
         .await?;
 
-    Ok(query.run(all.rows.into_iter().filter_map(|row| row.doc), &opts))
+    let mut response = query.run(all.rows.into_iter().filter_map(|row| row.doc), &opts);
+    // CouchDB does not run a no-op query, so it has nothing to warn about.
+    if !query.no_op {
+        response.warning = Some(NO_INDEX_WARNING.into());
+    }
+    Ok(response)
 }
 
 /// Apply a Mango query (selector, sort, skip, limit and field projection)
@@ -541,7 +560,7 @@ impl Query {
         I: IntoIterator<Item = serde_json::Value>,
     {
         if self.no_op {
-            return FindResponse { docs: Vec::new() };
+            return FindResponse::new(Vec::new());
         }
         let mut matched: Vec<Value> = docs
             .into_iter()
@@ -598,7 +617,7 @@ impl Query {
             Some(ref fields) => page.map(|doc| project(doc, fields)).collect(),
             None => page.collect(),
         };
-        FindResponse { docs }
+        FindResponse::new(docs)
     }
 }
 

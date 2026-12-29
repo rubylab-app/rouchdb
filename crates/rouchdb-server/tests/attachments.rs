@@ -185,6 +185,48 @@ async fn attachment_names_may_contain_slashes() {
     assert_eq!(&get(&app, "/db/doc/dir%2Fh.txt").await.body[..], b"nested");
 }
 
+/// #78: like CouchDB, an attachment sent with its data has neither `length`
+/// nor `stub`; a stub has both.
+#[tokio::test]
+async fn only_stubs_have_length_and_stub() {
+    let (_dir, apps) = local_apps();
+    for (name, _db, app) in apps {
+        // Base64 with two, one and no padding characters.
+        let atts = json!({
+            "1": {"content_type": "text/plain", "data": "YQ=="},
+            "2": {"content_type": "text/plain", "data": "YWI="},
+            "3": {"content_type": "text/plain", "data": "YWJj"},
+            "empty": {"content_type": "text/plain", "data": ""},
+        });
+        rev_of(&put(&app, "/db/a", json!({"_attachments": atts})).await);
+
+        let body = json!({"docs": [{"id": "a"}]});
+        for attachments in [true, false] {
+            let query = format!("attachments={attachments}");
+            let doc = get(&app, &format!("/db/a?{query}")).await.json();
+            let bulk = post(&app, &format!("/db/_bulk_get?{query}"), body.clone()).await;
+            let revs = get(&app, &format!("/db/a?open_revs=all&{query}")).await;
+            for doc in [
+                &doc,
+                &bulk.json()["results"][0]["docs"][0]["ok"],
+                &revs.json()[0]["ok"],
+            ] {
+                for (att, length) in [("1", 1), ("2", 2), ("3", 3), ("empty", 0)] {
+                    let mut got = doc["_attachments"][att].clone();
+                    let got = got.as_object_mut().unwrap();
+                    assert!(got.remove("digest").is_some(), "{name} {att} {doc}");
+                    let expected = if attachments {
+                        json!({"content_type": "text/plain", "revpos": 1, "data": atts[att]["data"]})
+                    } else {
+                        json!({"content_type": "text/plain", "revpos": 1, "length": length, "stub": true})
+                    };
+                    assert_eq!(json!(got), expected, "{name} {att} {doc}");
+                }
+            }
+        }
+    }
+}
+
 /// #76: the documents in `_all_docs`, `_changes` and `_find` responses list
 /// their attachments, with their data under `attachments=true`.
 #[tokio::test]

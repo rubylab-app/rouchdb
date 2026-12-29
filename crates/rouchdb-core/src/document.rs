@@ -153,8 +153,9 @@ impl AttachmentMeta {
 
     /// The attachment as a CouchDB `_attachments` member: inline with the
     /// base64 `data` when bytes are given, a stub otherwise. `revpos` is
-    /// written when known, `encoding`/`encoded_length` on stubs only (the
-    /// inline bytes are always decoded).
+    /// written when known. As in CouchDB, only stubs have `stub` and
+    /// `length`; they alone have `encoding`/`encoded_length` too (the inline
+    /// bytes are always decoded).
     pub fn to_json(&self, data: Option<&[u8]>) -> serde_json::Value {
         use base64::Engine;
         let mut m = serde_json::Map::new();
@@ -163,10 +164,8 @@ impl AttachmentMeta {
             m.insert("revpos".into(), self.revpos.into());
         }
         m.insert("digest".into(), self.digest.clone().into());
-        m.insert("length".into(), self.length.into());
         match data {
             Some(bytes) => {
-                m.insert("stub".into(), false.into());
                 m.insert(
                     "data".into(),
                     base64::engine::general_purpose::STANDARD
@@ -175,6 +174,7 @@ impl AttachmentMeta {
                 );
             }
             None => {
+                m.insert("length".into(), self.length.into());
                 m.insert("stub".into(), true.into());
                 if let Some(encoding) = &self.encoding {
                     m.insert("encoding".into(), encoding.clone().into());
@@ -1549,7 +1549,9 @@ mod tests {
         let json = doc.to_json();
         // CouchDB requires inline data as a base64 string, not a byte array.
         assert_eq!(json["_attachments"]["hi.txt"]["data"], "aGkh");
-        assert_eq!(json["_attachments"]["hi.txt"]["stub"], false);
+        // Like CouchDB, neither `length` nor `stub` next to the data.
+        assert!(json["_attachments"]["hi.txt"].get("length").is_none());
+        assert!(json["_attachments"]["hi.txt"].get("stub").is_none());
     }
 
     #[test]
@@ -1584,8 +1586,7 @@ mod tests {
         assert_eq!(
             doc.to_json()["_attachments"]["hi.txt"],
             serde_json::json!({"content_type": "text/plain", "revpos": 3,
-                "digest": attachment_digest(b"hi!"), "length": 3, "stub": false,
-                "data": "aGkh"})
+                "digest": attachment_digest(b"hi!"), "data": "aGkh"})
         );
 
         // Without a revpos (unknown), none is written.
